@@ -1,0 +1,281 @@
+# llm-eval-router
+
+A small, local CLI + proxy server that sits in front of any number of LLM
+backends (OpenAI, Anthropic, Ollama, Azure, anything [litellm](https://github.com/BerriAI/litellm)
+supports), picks which one should answer a given prompt using configurable
+semantic routing, and automatically falls back to another model if the
+chosen one is rate-limited or erroring.
+
+```
+                 ┌─────────────────────┐
+   prompt   ───▶ │   routing strategy   │  intent / keyword / manual
+                 └──────────┬──────────┘
+                            │ model name
+                            ▼
+                 ┌─────────────────────┐        429 / 500 / 503
+                 │   fallback chain     │ ──────────────────────┐
+                 └──────────┬──────────┘                        │
+                            │                                   ▼
+                            ▼                          ┌──────────────────┐
+                 ┌─────────────────────┐                │  next model in   │
+                 │  litellm.acompletion │ ◀───────────── │  the chain       │
+                 └──────────┬──────────┘                └──────────────────┘
+                            │
+                            ▼
+                 OpenAI-shaped chat.completion response
+```
+
+## Features
+
+- **Local proxy server** (`serve`) exposing an OpenAI-compatible
+  `/v1/chat/completions`, `/v1/models`, and `/health`. Every request and
+  response uses the same shape no matter which provider served it.
+- **Once-off CLI runs** (`run "<prompt>"`) — route and evaluate a single
+  prompt without starting the server.
+- **Interactive configuration** for any number of models (`models add`) and
+  routes (`routes add`), no hand-editing YAML required (though you can).
+- **Multiple routing strategies**, switchable at any time:
+  - `intent` — semantic similarity via [`semantic-router`](https://github.com/aurelio-labs/semantic-router)
+    and a HuggingFace encoder. Robust to rephrasing.
+  - `keyword` — plain substring matching. Instant, deterministic, no model
+    download required.
+  - `manual` — routing off; every prompt goes to one `default_model`.
+- **Automatic fallback** — configure a chain of backup models per primary
+  model, and pick which HTTP status codes (429/500/503 by default) should
+  trigger falling back to the next one.
+- **Stateful, single config file** at `~/.llm-eval-router/config.yaml`,
+  created and managed for you. Works the same on macOS, Linux, and Windows.
+- **Security-conscious**: API keys can be stored as `env:VAR_NAME` pointers
+  instead of literal secrets, the config file is chmod'd `600` on POSIX
+  systems, and keys are always masked when printed to the terminal.
+- **Async** end-to-end — the server and the once-off `run` command both call
+  `litellm.acompletion`, so concurrent requests to `serve` aren't blocked on
+  each other.
+- **Installable as a uv tool**, with `--help` on every command and command
+  group.
+
+## Installation
+
+Requires Python ≥3.10 and [uv](https://docs.astral.sh/uv/).
+
+```bash
+# From a local checkout / the unzipped project folder:
+uv tool install .
+
+# Or, for local development (editable install, picks up code changes immediately):
+uv tool install --editable .
+```
+
+This installs the `llm-eval-router` command onto your `PATH`. Verify with:
+
+```bash
+llm-eval-router --version
+llm-eval-router --help
+```
+
+To develop against it without installing globally:
+
+```bash
+uv sync --extra dev
+uv run llm-eval-router --help
+uv run pytest
+```
+
+## Quickstart
+
+```bash
+# 1. Create the config file
+llm-eval-router init
+
+# 2. Add a couple of models. You'll be prompted interactively.
+llm-eval-router models add
+#   Name: gpt4o-mini
+#   Provider: openai
+#   litellm model string override: [blank]
+#   API key, or env:VAR_NAME: env:OPENAI_API_KEY
+#   API base URL: [blank]
+#   Tier: cheap
+
+llm-eval-router models add
+#   Name: claude-sonnet
+#   Provider: anthropic
+#   API key, or env:VAR_NAME: env:ANTHROPIC_API_KEY
+#   Tier: premium
+
+# 3. Pick a routing strategy and add a route
+llm-eval-router routes strategy keyword
+llm-eval-router routes add
+#   Route name: code
+#   Enter keywords, one per line: python / sql / stack trace / traceback [blank to finish]
+#   Target model: claude-sonnet
+
+# 4. (Optional) configure fallback for when a model is rate-limited
+llm-eval-router fallbacks set gpt4o-mini --fallback claude-sonnet
+
+# 5. Run a prompt once-off
+export OPENAI_API_KEY=sk-...
+export ANTHROPIC_API_KEY=sk-ant-...
+llm-eval-router run "fix this python traceback for me"
+
+# 6. Or start the proxy server and hit it like any OpenAI-compatible endpoint
+llm-eval-router serve
+curl http://127.0.0.1:4000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"messages": [{"role": "user", "content": "fix this python traceback for me"}]}'
+```
+
+## Command reference
+
+Every command and group below supports `--help`.
+
+| Command | Purpose |
+|---|---|
+| `init` | Create an empty `config.yaml` if one doesn't exist. |
+| `serve [--host] [--port]` | Start the local OpenAI-compatible proxy (blocking). |
+| `run "<prompt>" [--model NAME]` | Route + evaluate a single prompt, print the answer, exit. |
+| `models add` | Interactively add or update a model backend. |
+| `models list` | Table of configured models (API keys masked). |
+| `models remove NAME` | Remove a model. |
+| `routes add` | Interactively add or update a route. |
+| `routes list` | Table of configured routes. |
+| `routes remove NAME` | Remove a route. |
+| `routes strategy [intent\|keyword\|manual]` | Get, or set, the global routing strategy. |
+| `fallbacks set MODEL -f FALLBACK [-f FALLBACK ...] [--trigger-status ...]` | Configure a model's fallback chain. |
+| `fallbacks list` | Table of configured fallback chains. |
+| `config show` | Print the config file path and contents. |
+| `config set-default MODEL` | Set the default model (used by `manual` strategy, and as a last resort). |
+
+## Configuration file
+
+Lives at `~/.llm-eval-router/config.yaml` (created via `init`, edited via the
+CLI, or by hand — it's plain YAML). Example:
+
+```yaml
+version: "1.0"
+routing_strategy: keyword
+default_model: gpt4o-mini
+encoder: all-MiniLM-L6-v2
+server:
+  host: 127.0.0.1
+  port: 4000
+models:
+  - name: gpt4o-mini
+    provider: openai
+    litellm_model: null      # defaults to "<provider>/<name>"
+    api_key: env:OPENAI_API_KEY
+    api_base: null
+    tier: cheap
+  - name: claude-sonnet
+    provider: anthropic
+    api_key: env:ANTHROPIC_API_KEY
+    tier: premium
+routes:
+  - name: code
+    utterances: [python, sql, "stack trace", traceback]
+    model: claude-sonnet
+fallbacks:
+  - model: gpt4o-mini
+    fallback_models: [claude-sonnet]
+    trigger_on_status: [429, 500, 503]
+```
+
+## Routing strategies, in more depth
+
+| Strategy | How it picks a model | Cost | Good for |
+|---|---|---|---|
+| `intent` | Embeds the prompt and each route's example utterances, routes to the closest match by cosine similarity | Loads a HuggingFace encoder on first use | Natural-language prompts where exact wording varies |
+| `keyword` | Case-insensitive substring match against each route's literal keyword list | Free, instant | Deterministic rules, no ML dependency needed at runtime |
+| `manual` | No matching at all — every prompt goes to `default_model` | Free | Getting started, or when you simply don't want dynamic routing |
+
+In all three cases, if nothing matches (or the strategy is `manual`), the
+request goes to `default_model`. If neither a route matches nor a default is
+set, the CLI/server returns a clear error telling you what to configure.
+
+## Fallback behavior
+
+Each model can have its own `fallbacks` entry: an ordered list of backup
+models, and the HTTP status codes that should trigger moving to the next one
+(429 - rate limited, 500/503 - upstream errors, by default). When a request
+comes in for a model with a configured fallback chain, `llm-eval-router`
+tries the primary model first; if it raises one of the trigger statuses, the
+next model in the chain is tried automatically, and so on. The response
+always reports which model actually served the request via `routed_model`
+(HTTP API) or a printed notice (CLI).
+
+## Endpoints (when running `serve`)
+
+All requests/responses use one consistent, OpenAI-compatible shape.
+
+**`POST /v1/chat/completions`**
+
+Request:
+```json
+{
+  "model": null,
+  "messages": [{"role": "user", "content": "fix this python traceback"}],
+  "stream": false
+}
+```
+Set `model` to a configured model name to bypass routing; leave it `null`
+to let the configured strategy choose.
+
+Response:
+```json
+{
+  "id": "chatcmpl-...",
+  "object": "chat.completion",
+  "created": 1737654321,
+  "model": "auto",
+  "routed_model": "claude-sonnet",
+  "choices": [
+    {"index": 0, "message": {"role": "assistant", "content": "..."}, "finish_reason": "stop"}
+  ],
+  "usage": {"prompt_tokens": 12, "completion_tokens": 48, "total_tokens": 60}
+}
+```
+
+Set `"stream": true` for a `text/event-stream` response instead (the model
+actually used is reported in the `X-Routed-Model` response header).
+
+**`GET /v1/models`** — lists configured models (`id`, `provider`, `tier`).
+
+**`GET /health`** — `{"status": "ok"}`.
+
+## Security notes
+
+- Prefer `env:VAR_NAME` over literal keys when running `models add` — the
+  value is only ever read from the environment at request time and never
+  touches disk.
+- If you do store a literal key, `config.yaml` is written with owner-only
+  permissions (`chmod 600`) on macOS/Linux. (This is a no-op on Windows,
+  where the equivalent protection is your user account's file permissions —
+  keep `env:` references there too if you can.)
+- The CLI never prints a raw key back to you — `models list` always shows a
+  masked form (`sk-a...9f2c`).
+
+## Development
+
+```bash
+uv sync --extra dev
+uv run pytest
+uv run llm-eval-router --help
+```
+
+Project layout:
+
+```
+src/llm_eval_router/
+  __init__.py     # package version
+  config.py       # pydantic models + YAML load/save + permission locking
+  security.py     # API-key resolution (env: pointers) and masking
+  router.py       # intent / keyword / manual model-selection strategies
+  llm_client.py   # async litellm calls + fallback-chain walking
+  server.py       # FastAPI app: /v1/chat/completions, /v1/models, /health
+  main.py         # typer CLI: init, serve, run, models/routes/fallbacks/config
+tests/
+  test_router.py  # unit tests for the keyword/manual routing logic
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
