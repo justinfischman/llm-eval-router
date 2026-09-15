@@ -76,7 +76,9 @@ def _cached_semantic_router(encoder_name: str, routes_key: tuple):
 
     routes = [Route(name=name, utterances=list(utterances)) for name, utterances in routes_key]
     encoder = HuggingFaceEncoder(name=encoder_name)
-    return SemanticRouter(routes=routes, encoder=encoder)
+    router = SemanticRouter(encoder=encoder)
+    router.add(routes)
+    return router
 
 
 def _build_semantic_router(config: Config):
