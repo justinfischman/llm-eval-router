@@ -6,6 +6,7 @@ for usage details on anything below.
 from __future__ import annotations
 
 import asyncio
+import click
 from typing import List, Optional
 
 import typer
@@ -156,7 +157,13 @@ def models_add() -> None:
     console.print("[bold]Add a model[/bold]")
 
     name = typer.prompt("Name (unique, used elsewhere in config)")
-    provider = typer.prompt("Provider (e.g. openai, anthropic, ollama, azure)")
+    provider = typer.prompt(
+        "Provider",
+        type=click.Choice(
+            ["openai", "anthropic", "ollama", "azure", "gemini", "vertex_ai", "huggingface", "cohere", "mistral"],
+            case_sensitive=False
+        )
+    )
     litellm_model = typer.prompt(
         "litellm model string override (blank = '<provider>/<name>')", default="", show_default=False
     )
