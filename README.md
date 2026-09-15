@@ -154,7 +154,7 @@ CLI, or by hand — it's plain YAML). Example:
 version: "1.0"
 routing_strategy: keyword
 default_model: gpt4o-mini
-encoder: all-MiniLM-L6-v2
+encoder: sentence-transformers/all-MiniLM-L6-v2
 server:
   host: 127.0.0.1
   port: 4000

@@ -87,8 +87,8 @@ class Config(BaseModel):
         description="Used by the 'manual' strategy, and as a last resort when no route matches under 'intent'/'keyword'.",
     )
     encoder: str = Field(
-        default="all-MiniLM-L6-v2",
-        description="HuggingFace encoder model used by the 'intent' routing strategy.",
+        default="sentence-transformers/all-MiniLM-L6-v2",
+        description="HuggingFace encoder model used by the 'intent' routing strategy. Must be a full HF Hub repo id (namespace/model).",
     )
     server: ServerConfig = Field(default_factory=ServerConfig)
 

@@ -12,7 +12,7 @@ dependencies = [
     "pydantic>=2.6.0",
     "pyyaml>=6.0.1",
     "litellm>=1.40.0",
-    "semantic-router>=0.0.60",
+    "semantic-router[local]>=0.1.0",
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.30.0",
 ]

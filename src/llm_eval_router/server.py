@@ -9,7 +9,9 @@ unless the caller pins one explicitly via the `model` field.
 """
 from __future__ import annotations
 
+import json
 import time
+import uuid
 from typing import List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -148,10 +150,50 @@ async def _stream_response(
         raise HTTPException(502, str(exc)) from exc
 
     async def event_source():
+        chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
+        created = int(time.time())
+
+        # OpenAI-compatible clients expect the *first* chunk to carry the
+        # role, exactly as api.openai.com does.
+        first_payload = {
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": routed_model,
+            "choices": [
+                {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+            ],
+        }
+        yield f"data: {json.dumps(first_payload)}\n\n"
+
+        finish_reason: Optional[str] = None
         async for chunk in chunks:
-            delta = chunk.choices[0].delta.content or ""
-            if delta:
-                yield f"data: {delta}\n\n"
+            choice = chunk.choices[0]
+            delta = choice.delta.content or ""
+            finish_reason = getattr(choice, "finish_reason", None) or finish_reason
+            if not delta:
+                continue
+            payload = {
+                "id": chunk_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": routed_model,
+                "choices": [
+                    {"index": 0, "delta": {"content": delta}, "finish_reason": None}
+                ],
+            }
+            yield f"data: {json.dumps(payload)}\n\n"
+
+        final_payload = {
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": routed_model,
+            "choices": [
+                {"index": 0, "delta": {}, "finish_reason": finish_reason or "stop"}
+            ],
+        }
+        yield f"data: {json.dumps(final_payload)}\n\n"
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
