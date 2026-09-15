@@ -25,6 +25,17 @@ chosen one is rate-limited or erroring.
                  OpenAI-shaped chat.completion response
 ```
 
+## Common Workflows
+
+Here is the recommended order of operations to get started:
+
+1. **Initialize**: Run `llm-eval-router init` to create the config file.
+2. **Add Models**: Run `llm-eval-router models add` to add your backends (repeat as needed).
+3. **Set Strategy**: Set your routing strategy with `llm-eval-router routes strategy intent`, `keyword`, or `manual`.
+4. **Configure Routes**: If using `intent` or `keyword` routing, add routes with `llm-eval-router routes add`.
+5. **Configure Fallbacks**: Set up automatic failure handling with `llm-eval-router fallbacks set`.
+6. **Start**: Run `llm-eval-router serve` to start the proxy.
+
 ## Features
 
 - **Local proxy server** (`serve`) exposing an OpenAI-compatible

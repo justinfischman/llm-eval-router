@@ -32,7 +32,7 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 models_app = typer.Typer(help="Add, list, and remove configured LLM backends.", no_args_is_help=True)
-routes_app = typer.Typer(help="Configure semantic routing between models.", no_args_is_help=True)
+routes_app = typer.Typer(help="Configure semantic routes (intent/keyword mapping) and routing strategy.", no_args_is_help=True)
 fallbacks_app = typer.Typer(help="Configure fallback chains for when a model errors out.", no_args_is_help=True)
 config_app = typer.Typer(help="Inspect or tweak top-level settings.", no_args_is_help=True)
 
@@ -255,7 +255,7 @@ def routes_strategy(
 def routes_add() -> None:
     """Interactively add (or update) a route.
 
-    For the 'intent' strategy, enter a few example phrases. For 'keyword',
+    For 'intent' strategy, enter a few example phrases. For 'keyword',
     enter the literal keywords/substrings to match against incoming prompts.
     """
     cfg = load_config()
@@ -264,7 +264,8 @@ def routes_add() -> None:
         raise typer.Exit(1)
 
     name = typer.prompt("Route name (e.g. 'code', 'creative-writing')")
-    console.print("Enter example phrases / keywords, one per line. Empty line to finish.")
+    console.print(f"Enter example phrases/keywords (strategy: {cfg.routing_strategy.value}).")
+    console.print("One per line. Empty line to finish.")
     utterances: List[str] = []
     while True:
         line = typer.prompt("  -", default="", show_default=False)
