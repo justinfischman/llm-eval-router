@@ -1,5 +1,5 @@
 class LlmEvalRouter < Formula
-  desc "Local semantic-routing proxy that spreads prompts across multiple LLM backends, with automatic fallback on rate limits"
+  desc "Local semantic-routing proxy for multiple LLM backends with fallback"
   homepage "https://github.com/justinfischman/llm-eval-router"
   url "https://github.com/justinfischman/llm-eval-router.git", branch: "main"
   version "0.1.0"
