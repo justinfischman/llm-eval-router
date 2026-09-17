@@ -16,6 +16,7 @@ each streamed chunk.
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from typing import Any, List, Literal, Optional
@@ -34,6 +35,47 @@ from llm_eval_router.router import select_model
 # `model` string once the user picks one from a dropdown — there's no way
 # for them to send "no model" through their UI.
 AUTO_MODEL_NAME = "auto"
+
+# Cline (and similar agentic clients) append an <environment_details> block
+# — open files, terminal state, file listings — to virtually every user
+# turn, and relay tool results back as plain `user`-role messages with no
+# distinguishing role tag. So "the most recent user message" is almost
+# never just plain human-typed text; it's that plus (or entirely) injected
+# noise. This marks where the injected block starts, so we can strip it off
+# and route on whatever the human actually typed this turn, if anything.
+_ENV_DETAILS_MARKER = re.compile(r"<environment_details>", re.IGNORECASE)
+
+
+def _strip_agent_noise(text: str) -> str:
+    """Drop everything from an injected <environment_details> block onward.
+    A no-op for plain clients that never send one."""
+    if not text:
+        return ""
+    return _ENV_DETAILS_MARKER.split(text)[0].strip()
+
+
+def _routing_text(messages: List["ChatMessage"]) -> str:
+    """Find the most recent turn that actually reflects a human instruction,
+    walking backward from the latest message, so a genuinely new ask
+    mid-conversation is picked up on its own turn rather than sticking to
+    whatever was routed at the start.
+
+    A turn only counts once its Cline-injected noise is stripped and at
+    least a few words of real text are left — a bare tool-result relay
+    strips down to little or nothing and is skipped. This is a heuristic,
+    not a guarantee: an unusually short but genuine follow-up ("use bash
+    not zsh") could be skipped in favor of the original task. If nothing
+    in the whole conversation clears that bar, falls back to the first
+    user turn — the one message that's essentially always genuine.
+    """
+    user_msgs = [m for m in messages if m.role == "user" and m.content]
+    if not user_msgs:
+        return ""
+    for m in reversed(user_msgs):
+        stripped = _strip_agent_noise(m.content)
+        if len(stripped.split()) >= 4:
+            return stripped
+    return _strip_agent_noise(user_msgs[0].content) or user_msgs[0].content
 
 
 class ChatMessage(BaseModel):
@@ -209,10 +251,11 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         if req.model and req.model != AUTO_MODEL_NAME and cfg.get_model(req.model) is None:
             raise HTTPException(404, f"Unknown model '{req.model}'. See GET /v1/models.")
 
-        last_user = next(
-            (m.content for m in reversed(req.messages) if m.role == "user" and m.content),
-            req.messages[-1].content or "",
-        )
+        # See _routing_text: re-derives from the most recent turn that
+        # looks like a genuine instruction rather than Cline's injected
+        # environment/tool-result noise, falling back to the original task
+        # if nothing since qualifies.
+        routing_text = _routing_text(req.messages)
         # exclude_none so a message that never used tool_calls/tool_call_id/name
         # doesn't send those keys as explicit nulls to the underlying provider.
         messages = [m.model_dump(exclude_none=True) for m in req.messages]
@@ -220,7 +263,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
 
         try:
             pin_model = req.model if (req.model and req.model != AUTO_MODEL_NAME) else None
-            model_name = pin_model or select_model(last_user, cfg)
+            model_name = pin_model or select_model(routing_text, cfg)
         except RuntimeError as exc:
             raise HTTPException(400, str(exc)) from exc
 
