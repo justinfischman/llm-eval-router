@@ -19,8 +19,10 @@ from llm_eval_router.config import (
     Config,
     FallbackConfig,
     ModelConfig,
+    Provider,
     RouteConfig,
     RoutingStrategy,
+    Tier,
     load_config,
     save_config,
 )
@@ -159,20 +161,22 @@ def models_add() -> None:
     name = typer.prompt("Name (unique, used elsewhere in config)")
     provider = typer.prompt(
         "Provider",
-        type=click.Choice(
-            ["openai", "anthropic", "ollama", "azure", "gemini", "vertex_ai", "huggingface", "cohere", "mistral"],
-            case_sensitive=False
-        )
+        type=click.Choice([p.value for p in Provider], case_sensitive=False),
     )
     litellm_model = typer.prompt(
-        "litellm model string override (blank = '<provider>/<name>')", default="", show_default=False
+        "litellm model string override (blank = automatic, recommended)", default="", show_default=False
     )
     console.print(
-        "[dim]Tip: store 'env:YOUR_VAR_NAME' instead of a raw key to keep secrets out of config.yaml.[/dim]"
+        "[dim]Tip: store 'env:YOUR_VAR_NAME' or 'cmd:your-keychain-lookup-command' instead of "
+        "a raw key to keep secrets out of config.yaml.[/dim]"
     )
     api_key = typer.prompt("API key, or env:VAR_NAME (blank if not needed)", default="", show_default=False)
     api_base = typer.prompt("API base URL (blank for provider default)", default="", show_default=False)
-    tier = typer.prompt("Tier label (free-form, e.g. cheap/fast/premium)", default="standard")
+    tier = typer.prompt(
+        "Tier",
+        type=click.Choice([t.value for t in Tier], case_sensitive=False),
+        default=Tier.STANDARD.value,
+    )
 
     model = ModelConfig(
         name=name,
@@ -207,10 +211,10 @@ def models_list() -> None:
     for m in cfg.models:
         table.add_row(
             m.name,
-            m.provider,
+            m.provider.value,
             m.litellm_id(),
             mask_secret(m.api_key),
-            m.tier,
+            m.tier.value,
             "yes" if m.name == cfg.default_model else "",
         )
     console.print(table)
