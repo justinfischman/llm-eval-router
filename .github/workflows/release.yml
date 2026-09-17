@@ -1,0 +1,75 @@
+name: Release
+
+# Fires when you cut a release by pushing a version tag, e.g.:
+#   git tag v0.2.0 && git push origin v0.2.0
+#
+# In one run, this: (1) creates the GitHub Release for that tag, and
+# (2) updates Formula/llm-eval-router.rb's `version` and `url ... tag:`
+# fields to match that exact tag, committed back to main — so the tag,
+# the release, and the formula can never drift out of sync with each
+# other. Previously `version` in the formula was a hand-maintained
+# string with no link to what `url` actually pointed at; this replaces
+# that manual step entirely.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Derive version from the pushed tag
+        id: version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          # Dereference to the underlying commit SHA regardless of whether
+          # this is a lightweight or annotated tag — `rev-parse` alone on an
+          # annotated tag returns the *tag object's* SHA, not the commit's,
+          # which would make Homebrew's tag+revision check fail.
+          REVISION="$(git rev-parse "${TAG}^{commit}")"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+
+      - name: Update Formula/llm-eval-router.rb to match this tag + commit
+        run: |
+          FORMULA="Formula/llm-eval-router.rb"
+          # version "x.y.z" -> version "<new>"
+          sed -i -E 's/^(  version ")[^"]*(")/\1${{ steps.version.outputs.version }}\2/' "$FORMULA"
+          # Rewrite everything after the git URL string in one shot, so this
+          # works whether the prior state was `branch: "main"`, a bare
+          # `tag: "vOLD"`, or an existing `tag: ..., revision: ...` pair.
+          sed -i -E "s#(  url \"[^\"]*\.git\")(,.*)?\$#\\1, tag: \"${{ steps.version.outputs.tag }}\", revision: \"${{ steps.version.outputs.revision }}\"#" "$FORMULA"
+          echo "--- Formula/llm-eval-router.rb after update ---"
+          grep -E 'version "|url "' "$FORMULA"
+
+      - name: Commit the formula update, if anything changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/llm-eval-router.rb
+          if git diff --cached --quiet; then
+            echo "Formula already matches ${{ steps.version.outputs.tag }} — nothing to commit."
+          else
+            git commit -m "chore: bump formula to ${{ steps.version.outputs.tag }}"
+            git push origin main
+          fi
+
+      - name: Create GitHub Release for this tag
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ${{ steps.version.outputs.tag }}
+          generate_release_notes: true

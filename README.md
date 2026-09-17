@@ -77,6 +77,24 @@ uv tool install .
 uv tool install --editable .
 ```
 
+### Homebrew
+
+A formula lives at `Formula/llm-eval-router.rb` in this same repo (not a
+separate tap repo, so the short `brew tap user/repo` form doesn't apply —
+that shorthand only works for repos literally named `homebrew-<name>`).
+Tap and install with the explicit two-argument form instead:
+
+```bash
+brew tap justinfischman/llm-eval-router https://github.com/justinfischman/llm-eval-router.git
+brew install justinfischman/llm-eval-router/llm-eval-router
+```
+
+The formula only depends on `uv` — it creates its own virtualenv under the
+formula's `libexec` directory and runs `uv pip install .` into it (the same
+normal-wheel resolution path as the manual `uv tool install` above), then
+wraps the entry point into `bin` so `brew uninstall`/`brew upgrade`/`brew
+list` all work correctly. `brew upgrade` re-fetches `main` and reinstalls.
+
 This installs the `llm-eval-router` command onto your `PATH`. Verify with:
 
 ```bash
