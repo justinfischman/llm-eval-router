@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -255,6 +256,7 @@ class MCPGateway:
             logger.warning(
                 "MCP server '%s' failed to connect (%s) — skipping.", server.name, exc
             )
+            logger.debug("MCP server '%s' connect failure detail:", server.name, exc_info=True)
             if not ready.done():
                 ready.set_result(
                     ServerStatus(name=server.name, connected=False, error=str(exc))
@@ -368,6 +370,7 @@ class MCPGateway:
         """
         gateway_tool = self.get(name)
         if gateway_tool is None:
+            logger.warning("Tool call requested unknown tool '%s'.", name)
             return ToolResult(
                 qualified_name=name,
                 text=f"Unknown tool '{name}'.",
@@ -376,11 +379,21 @@ class MCPGateway:
 
         connection = self._connection_for(gateway_tool)
         if connection is None:  # pragma: no cover - defensive
+            logger.warning(
+                "Tool '%s' has no live connection (server disconnected?).",
+                gateway_tool.qualified_name,
+            )
             return ToolResult(
                 qualified_name=gateway_tool.qualified_name,
                 text=f"No live connection for tool '{gateway_tool.qualified_name}'.",
                 is_error=True,
             )
+
+        # Arg *keys* only, never values - arguments routinely carry file
+        # contents, shell commands or secrets that don't belong in a log.
+        arg_keys = sorted((arguments or {}).keys())
+        started = time.monotonic()
+        logger.info("Tool call start: '%s' args=%s", gateway_tool.qualified_name, arg_keys)
 
         try:
             result = await asyncio.wait_for(
@@ -388,6 +401,12 @@ class MCPGateway:
                 timeout=connection.config.timeout,
             )
         except asyncio.TimeoutError:
+            logger.warning(
+                "Tool call timeout: '%s' after %.1fs (limit %.1fs)",
+                gateway_tool.qualified_name,
+                time.monotonic() - started,
+                connection.config.timeout,
+            )
             return ToolResult(
                 qualified_name=gateway_tool.qualified_name,
                 text=(
@@ -397,10 +416,26 @@ class MCPGateway:
                 is_error=True,
             )
         except Exception as exc:  # noqa: BLE001 - surfaced to the model instead
+            # The model only gets str(exc); the full traceback goes to the
+            # log, which is the whole point - a tool crash used to leave no
+            # server-side trace of what actually happened.
+            logger.exception("Tool call failed: '%s'", gateway_tool.qualified_name)
             return ToolResult(
                 qualified_name=gateway_tool.qualified_name,
                 text=f"Tool '{gateway_tool.qualified_name}' failed: {exc}",
                 is_error=True,
+            )
+
+        elapsed_ms = (time.monotonic() - started) * 1000
+        if result.is_error:
+            logger.warning(
+                "Tool call returned an error: '%s' in %.1fms",
+                gateway_tool.qualified_name,
+                elapsed_ms,
+            )
+        else:
+            logger.info(
+                "Tool call ok: '%s' in %.1fms", gateway_tool.qualified_name, elapsed_ms
             )
 
         return ToolResult(

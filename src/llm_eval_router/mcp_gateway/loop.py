@@ -238,8 +238,27 @@ class ToolLoop:
                 )
 
             working.append(_message_to_dict(response.choices[0].message))
+            logger.info(
+                "Tool loop iteration %d/%d for '%s': %d call(s) requested.",
+                iteration,
+                policy.max_iterations,
+                model_name,
+                len(tool_calls),
+            )
             round_records = await self._execute_round(tool_calls, policy, working)
             records.extend(round_records)
+            # This is the record that used to be computed and then thrown
+            # away: no ToolCallRecord ever reached a log line, so a model
+            # calling a tool that errored or hung was indistinguishable from
+            # any other kind of failure once you were only looking at logs.
+            for record in round_records:
+                logger.info(
+                    "Tool loop call result: '%s' error=%s result_chars=%d summarized=%s",
+                    record.qualified_name,
+                    record.is_error,
+                    record.result_chars,
+                    record.summarized,
+                )
 
         # Iteration cap reached: return the last response as-is.
         logger.warning(
