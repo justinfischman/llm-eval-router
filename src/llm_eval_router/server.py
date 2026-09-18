@@ -27,6 +27,7 @@ import logging
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request
@@ -37,6 +38,7 @@ import litellm
 
 from llm_eval_router import llm_client
 from llm_eval_router.config import Config, ModelConfig, load_config
+from llm_eval_router.request_context import bind as bind_request_id
 from llm_eval_router.usage_logger import TokenUsageLogger
 from limits import RateLimitItemPerMinute
 from limits.storage import MemoryStorage
@@ -356,6 +358,42 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     # every `serve`) instead of accumulating duplicate loggers.
     litellm.callbacks = [TokenUsageLogger()]
 
+    @app.middleware("http")
+    async def _request_logging(request: Request, call_next):
+        """Give every request a short id, log its start/end, and make sure an
+        unhandled exception is written to the log (with a traceback) before
+        it becomes a bare 500 - previously nothing did this, so a crash
+        inside a handler left no server-side trace at all beyond whatever
+        uvicorn's own access log happened to print.
+
+        The id is bound for the lifetime of the request via a contextvar
+        (see request_context.py), so every log line emitted anywhere further
+        down the call stack - routing, the tool loop, individual tool calls -
+        picks it up automatically without being passed as a parameter.
+        """
+        with bind_request_id() as request_id:
+            start = time.monotonic()
+            logger.info("%s %s - start", request.method, request.url.path)
+            try:
+                response = await call_next(request)
+            except Exception:
+                logger.exception(
+                    "%s %s - unhandled exception after %.1fms",
+                    request.method,
+                    request.url.path,
+                    (time.monotonic() - start) * 1000,
+                )
+                raise
+            response.headers["X-Request-Id"] = request_id
+            logger.info(
+                "%s %s - %d in %.1fms",
+                request.method,
+                request.url.path,
+                response.status_code,
+                (time.monotonic() - start) * 1000,
+            )
+            return response
+
     if mcp_asgi_app is not None:
         # Mounted rather than routed: the streamable-http transport needs the
         # raw ASGI scope for GET (SSE), POST and DELETE on the same path.
@@ -488,7 +526,16 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             pin_model = req.model if (req.model and req.model != AUTO_MODEL_NAME) else None
             model_name = pin_model or select_model(routing_text, cfg)
         except RuntimeError as exc:
+            logger.warning("Routing failed for request: %s", exc)
             raise HTTPException(400, str(exc)) from exc
+
+        logger.info(
+            "Routed to '%s' (pinned=%s, stream=%s, tools=%d)",
+            model_name,
+            pin_model is not None,
+            req.stream,
+            len(req.tools or []),
+        )
 
         _enforce_model_rate_limit(app, request, cfg.get_model(model_name), model_name)
 
@@ -520,14 +567,23 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                         **loop_kwargs,
                     )
                 except llm_client.NoModelsAvailableError as exc:
+                    logger.warning("Tool loop for '%s' failed: %s", model_name, exc)
                     raise HTTPException(502, str(exc)) from exc
 
         if tool_outcome is not None:
             response, routed_model = tool_outcome.response, tool_outcome.model_name
+            logger.info(
+                "Tool loop for '%s' finished after %d iteration(s), %d call(s)%s",
+                model_name,
+                tool_outcome.iterations,
+                len(tool_outcome.calls),
+                " (hit iteration cap)" if tool_outcome.hit_iteration_cap else "",
+            )
         else:
             try:
                 response, routed_model = await llm_client.complete(messages, model_name, cfg, **extra_kwargs)
             except llm_client.NoModelsAvailableError as exc:
+                logger.warning("Completion for '%s' failed: %s", model_name, exc)
                 raise HTTPException(502, str(exc)) from exc
 
         choice = response.choices[0]
@@ -621,7 +677,7 @@ async def _stream_response(messages: list, model_name: str, cfg: Config, extra_k
             # be on the wire, so the only safe move left is to end the SSE
             # stream cleanly instead of letting the exception blow up the
             # connection.
-            logger.error("Stream from '%s' failed mid-response: %s", routed_model, exc)
+            logger.exception("Stream from '%s' failed mid-response", routed_model)
             stream_error = str(exc)
 
         final_payload = {
@@ -653,6 +709,18 @@ def run_server(config: Optional[Config] = None) -> None:
     """Blocking call: start the uvicorn server using host/port from config."""
     import uvicorn
 
+    from llm_eval_router.logging_config import configure_logging
+
     cfg = config or load_config()
+    # force=True: the CLI's top-level callback (main.py) already configured
+    # logging once with a default/CLI-flag level before this ever runs, but
+    # config.yaml's own server.log_level/log_file are only known once cfg is
+    # loaded here - this call is what actually makes them take effect.
+    log_file = configure_logging(
+        level=cfg.server.log_level,
+        log_file=Path(cfg.server.log_file) if cfg.server.log_file else None,
+        force=True,
+    )
+    logger.info("Logging to %s (console level: %s)", log_file, cfg.server.log_level)
     app = create_app(cfg)
-    uvicorn.run(app, host=cfg.server.host, port=cfg.server.port)
+    uvicorn.run(app, host=cfg.server.host, port=cfg.server.port, log_config=None)
