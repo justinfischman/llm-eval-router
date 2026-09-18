@@ -304,6 +304,21 @@ class ServerConfig(BaseModel):
             "for any model that doesn't set its own rate_limit_per_minute."
         ),
     )
+    log_level: str = Field(
+        default="INFO",
+        description=(
+            "DEBUG, INFO, WARNING, ERROR or CRITICAL. Overridden at runtime by "
+            "the LLM_EVAL_ROUTER_LOG_LEVEL env var or `serve --log-level`, if set. "
+            "The log file always captures DEBUG regardless of this value."
+        ),
+    )
+    log_file: Optional[str] = Field(
+        default=None,
+        description=(
+            "Path to the rotating log file. Defaults to ~/.llm-eval-router/router.log "
+            "if unset."
+        ),
+    )
 
 
 class Config(BaseModel):
