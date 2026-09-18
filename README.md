@@ -282,6 +282,45 @@ actually used is reported in the `X-Routed-Model` response header).
 - The CLI never prints a raw key back to you — `models list` always shows a
   masked form (`sk-a...9f2c`).
 
+## Logging
+
+Every `serve` run and every CLI command writes to a rotating log file at
+`~/.llm-eval-router/router.log` (10MB x 5 backups) in addition to the
+console, specifically so a lost or garbled terminal capture — a wedged
+shell, a client whose shell integration drops output — never loses the
+only copy of what actually happened server-side.
+
+Each HTTP request gets a short id (also returned as the `X-Request-Id`
+response header), and that id is stamped onto every log line the request
+triggers — including the model it was routed to and every MCP tool call
+it made — so you can grep the log for one id and see the whole story:
+
+```
+2026-09-18 13:12:48 INFO [req-3ea8a9f9] llm_eval_router.server: POST /v1/chat/completions - start
+2026-09-18 13:12:48 INFO [req-3ea8a9f9] llm_eval_router.server: Routed to 'coder' (pinned=False, stream=False, tools=4)
+2026-09-18 13:12:49 INFO [req-3ea8a9f9] llm_eval_router.mcp_gateway.gateway: Tool call start: 'shell.run' args=['command']
+2026-09-18 13:12:50 WARNING [req-3ea8a9f9] llm_eval_router.mcp_gateway.gateway: Tool call returned an error: 'shell.run' in 842.1ms
+2026-09-18 13:12:50 INFO [req-3ea8a9f9] llm_eval_router.server: POST /v1/chat/completions - 200 in 1820.4ms
+```
+
+A tool call's *arguments* are never logged (only their key names) — they
+routinely carry file contents or secrets — but every call's timing,
+success/failure, and (on failure) the full exception with traceback are
+always in the file, even when the console is quiet.
+
+Control verbosity, in order of precedence:
+
+1. `--log-level DEBUG` / `--verbose` (`-v`) on the CLI, e.g.
+   `llm-eval-router --verbose serve`.
+2. `LLM_EVAL_ROUTER_LOG_LEVEL=DEBUG` in the environment.
+3. `server.log_level` in `config.yaml` (default `INFO`).
+
+The console level above controls what you see scroll by; the log *file*
+always captures DEBUG regardless, so turning up verbosity after the fact
+never loses anything that already happened. `server.log_file` in
+`config.yaml` overrides where the file is written if you want it
+somewhere other than `~/.llm-eval-router/router.log`.
+
 ## Development
 
 ```bash
@@ -294,15 +333,19 @@ Project layout:
 
 ```
 src/llm_eval_router/
-  __init__.py     # package version
-  config.py       # pydantic models + YAML load/save + permission locking
-  security.py     # API-key resolution (env: pointers) and masking
-  router.py       # intent / keyword / manual model-selection strategies
-  llm_client.py   # async litellm calls + fallback-chain walking
-  server.py       # FastAPI app: /v1/chat/completions, /v1/models, /health
-  main.py         # typer CLI: init, serve, run, models/routes/fallbacks/config
+  __init__.py         # package version
+  config.py           # pydantic models + YAML load/save + permission locking
+  security.py         # API-key resolution (env: pointers) and masking
+  router.py           # intent / keyword / manual model-selection strategies
+  llm_client.py       # async litellm calls + fallback-chain walking
+  logging_config.py   # console + rotating-file logging setup
+  request_context.py  # per-request/per-tool-call correlation id
+  server.py           # FastAPI app: /v1/chat/completions, /v1/models, /health
+  main.py             # typer CLI: init, serve, run, models/routes/fallbacks/config
+  mcp_gateway/         # MCP client aggregation, tool-call loop, policy
 tests/
-  test_router.py  # unit tests for the keyword/manual routing logic
+  test_router.py         # unit tests for the keyword/manual routing logic
+  test_logging_config.py # logging setup + request-id correlation
 ```
 
 ## License

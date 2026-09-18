@@ -243,6 +243,44 @@ def test_failing_tool_is_reported_as_error_result():
     assert result.text
 
 
+def test_failing_tool_call_logs_a_warning(caplog):
+    """The whole point of instrumenting call_tool: a tool that errors must
+    leave a server-side trace, not just an error string handed to the model."""
+
+    async def body():
+        async with MCPGateway(_config()) as gw:
+            return await gw.call_tool("probe.boom", {})
+
+    with caplog.at_level("WARNING", logger="llm_eval_router.mcp_gateway.gateway"):
+        _run(body)
+
+    assert any("probe.boom" in record.message for record in caplog.records)
+
+
+def test_successful_tool_call_logs_start_and_ok(caplog):
+    async def body():
+        async with MCPGateway(_config()) as gw:
+            return await gw.call_tool("probe.add", {"a": 1, "b": 2})
+
+    with caplog.at_level("INFO", logger="llm_eval_router.mcp_gateway.gateway"):
+        _run(body)
+
+    messages = [record.message for record in caplog.records]
+    assert any("Tool call start" in m and "probe.add" in m for m in messages)
+    assert any("Tool call ok" in m and "probe.add" in m for m in messages)
+
+
+def test_unknown_tool_call_logs_a_warning(caplog):
+    async def body():
+        async with MCPGateway(_config()) as gw:
+            return await gw.call_tool("ghost.tool", {})
+
+    with caplog.at_level("WARNING", logger="llm_eval_router.mcp_gateway.gateway"):
+        _run(body)
+
+    assert any("ghost.tool" in record.message for record in caplog.records)
+
+
 def test_bad_arguments_are_reported_as_error_result():
     async def body():
         async with MCPGateway(_config()) as gw:
