@@ -29,12 +29,22 @@ import time
 import uuid
 from typing import Any, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+import litellm
+
 from llm_eval_router import llm_client
-from llm_eval_router.config import Config, load_config
+from llm_eval_router.config import Config, ModelConfig, load_config
+from llm_eval_router.usage_logger import TokenUsageLogger
+from limits import RateLimitItemPerMinute
+from limits.storage import MemoryStorage
+from limits.strategies import MovingWindowRateLimiter
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+
 from llm_eval_router.router import select_model
 
 logger = logging.getLogger(__name__)
@@ -221,6 +231,32 @@ def _extra_completion_kwargs(req: "ChatCompletionRequest") -> dict:
     return extra
 
 
+def _enforce_model_rate_limit(
+    app: FastAPI, request: Request, model: Optional[ModelConfig], model_name: str
+) -> None:
+    """Stricter cap layered on top of the flat @limiter.limit backstop on the
+    route itself - only engages for a model that sets its own
+    rate_limit_per_minute in config.yaml. Keyed by client address *and*
+    model name, so this model's limit doesn't eat into another model's
+    budget for the same client.
+
+    Uses the `limits` package directly (slowapi's own underlying engine)
+    rather than slowapi's decorator, because the decorator only ever sees
+    the raw Request - it can't know which model a request routed to until
+    the body is parsed and (for 'auto') semantic routing has run.
+    """
+    if model is None or model.rate_limit_per_minute is None:
+        return
+    item = RateLimitItemPerMinute(model.rate_limit_per_minute)
+    key = f"{get_remote_address(request)}:{model_name}"
+    if not app.state.model_rate_limiter.hit(item, key):
+        raise HTTPException(
+            429,
+            f"Rate limit exceeded for model '{model_name}': "
+            f"{model.rate_limit_per_minute}/minute.",
+        )
+
+
 def create_app(config: Optional[Config] = None) -> FastAPI:
     cfg = config or load_config()
     mcp_enabled = cfg.mcp.enabled and bool(cfg.mcp.servers)
@@ -299,6 +335,26 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     )
     app.state.config = cfg
     app.state.gateway = gateway
+
+    limiter = Limiter(key_func=get_remote_address)
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+    # Per-model overrides (ModelConfig.rate_limit_per_minute) need the
+    # *routed* model name, which isn't known until inside the handler body -
+    # slowapi's decorator only ever sees the raw Request. So `limiter` above
+    # (applied via the decorator on the route, using
+    # cfg.server.default_rate_limit_per_minute) is a flat, server-wide
+    # backstop, and `model_rate_limiter` is a second, stricter check applied
+    # manually inside chat_completions once the model is resolved, for any
+    # model that sets its own rate_limit_per_minute.
+    app.state.model_rate_limiter = MovingWindowRateLimiter(MemoryStorage())
+
+    # One JSON line per completed litellm call (see usage_logger.py). This
+    # replaces litellm.callbacks wholesale rather than appending, so
+    # create_app() stays idempotent across repeated calls (every test,
+    # every `serve`) instead of accumulating duplicate loggers.
+    litellm.callbacks = [TokenUsageLogger()]
 
     if mcp_asgi_app is not None:
         # Mounted rather than routed: the streamable-http transport needs the
@@ -399,12 +455,18 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             "is_error": result.is_error,
         }
 
+    # Server-side tool execution. Only engaged when MCP is on, the routed
+    # model is actually allowed to use tools, and the request isn't
+    # streamed — a streamed response can't be paused mid-flight to run a
+    # tool and resume. Everything else takes the original passthrough
+    # path unchanged.
     @app.post(
         "/v1/chat/completions",
         response_model=None,
         summary="OpenAI-compatible chat completion, with semantic routing + fallback",
     )
-    async def chat_completions(req: ChatCompletionRequest):
+    @limiter.limit(f"{cfg.server.default_rate_limit_per_minute}/minute")
+    async def chat_completions(request: Request, req: ChatCompletionRequest):
         cfg: Config = app.state.config
         if not req.messages:
             raise HTTPException(400, "`messages` must not be empty.")
@@ -427,6 +489,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             model_name = pin_model or select_model(routing_text, cfg)
         except RuntimeError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+        _enforce_model_rate_limit(app, request, cfg.get_model(model_name), model_name)
 
         # Server-side tool execution. Only engaged when MCP is on, the routed
         # model is actually allowed to use tools, and the request isn't
@@ -494,6 +558,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     return app
 
 
+
 async def _stream_response(messages: list, model_name: str, cfg: Config, extra_kwargs: dict) -> StreamingResponse:
     try:
         chunks, routed_model = await llm_client.stream(messages, model_name, cfg, **extra_kwargs)
@@ -518,33 +583,46 @@ async def _stream_response(messages: list, model_name: str, cfg: Config, extra_k
         yield f"data: {json.dumps(first_payload)}\n\n"
 
         finish_reason: Optional[str] = None
-        async for chunk in chunks:
-            choice = chunk.choices[0]
-            delta_obj = choice.delta
-            content = delta_obj.content or ""
-            tool_call_deltas = getattr(delta_obj, "tool_calls", None)
-            finish_reason = getattr(choice, "finish_reason", None) or finish_reason
+        stream_error: Optional[str] = None
+        try:
+            async for chunk in chunks:
+                choice = chunk.choices[0]
+                delta_obj = choice.delta
+                content = delta_obj.content or ""
+                tool_call_deltas = getattr(delta_obj, "tool_calls", None)
+                finish_reason = getattr(choice, "finish_reason", None) or finish_reason
 
-            # A tool-call-only chunk has no plain content — don't drop it.
-            if not content and not tool_call_deltas:
-                continue
+                # A tool-call-only chunk has no plain content — don't drop it.
+                if not content and not tool_call_deltas:
+                    continue
 
-            delta_payload: dict = {}
-            if content:
-                delta_payload["content"] = content
-            if tool_call_deltas:
-                delta_payload["tool_calls"] = _serialize_tool_call_deltas(tool_call_deltas)
+                delta_payload: dict = {}
+                if content:
+                    delta_payload["content"] = content
+                if tool_call_deltas:
+                    delta_payload["tool_calls"] = _serialize_tool_call_deltas(tool_call_deltas)
 
-            payload = {
-                "id": chunk_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": routed_model,
-                "choices": [
-                    {"index": 0, "delta": delta_payload, "finish_reason": None}
-                ],
-            }
-            yield f"data: {json.dumps(payload)}\n\n"
+                payload = {
+                    "id": chunk_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": routed_model,
+                    "choices": [
+                        {"index": 0, "delta": delta_payload, "finish_reason": None}
+                    ],
+                }
+                yield f"data: {json.dumps(payload)}\n\n"
+        except Exception as exc:  # noqa: BLE001
+            # llm_client.stream() already fell back quickly - it buffers and
+            # checks each candidate's first chunk before returning, so any
+            # error surfacing there switches models before anything reaches
+            # this generator. An error here means we're past that point and
+            # already committed to `routed_model`; some content may already
+            # be on the wire, so the only safe move left is to end the SSE
+            # stream cleanly instead of letting the exception blow up the
+            # connection.
+            logger.error("Stream from '%s' failed mid-response: %s", routed_model, exc)
+            stream_error = str(exc)
 
         final_payload = {
             "id": chunk_id,
@@ -552,9 +630,15 @@ async def _stream_response(messages: list, model_name: str, cfg: Config, extra_k
             "created": created,
             "model": routed_model,
             "choices": [
-                {"index": 0, "delta": {}, "finish_reason": finish_reason or "stop"}
+                {
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": finish_reason or ("error" if stream_error else "stop"),
+                }
             ],
         }
+        if stream_error:
+            final_payload["error"] = {"message": stream_error, "type": "mid_stream_error"}
         yield f"data: {json.dumps(final_payload)}\n\n"
         yield "data: [DONE]\n\n"
 

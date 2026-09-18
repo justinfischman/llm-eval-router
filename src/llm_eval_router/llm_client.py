@@ -82,11 +82,26 @@ async def _call_one(model: ModelConfig, messages: list, **extra_kwargs: Any):
     )
 
 
+async def _prepend(first_item: Any, rest: AsyncIterator) -> AsyncIterator:
+    """Re-attach an already-pulled first item to the front of an iterator."""
+    yield first_item
+    async for item in rest:
+        yield item
+
+
 async def stream(
     prompt_messages: list, model_name: str, config: Config, **extra_kwargs: Any
 ) -> Tuple[AsyncIterator, str]:
-    """Streaming variant. Falls back only if starting the stream itself raises
-    (once tokens are flowing, we commit to that model for the response).
+    """Streaming variant. Falls back quickly: for each candidate, we open the
+    stream *and* pull its first chunk before committing to it, because most
+    providers (via litellm) surface a 429/500/503 either when the connection
+    is opened or on that first chunk rather than partway through the body.
+    Catching it there means we can still silently retry the next model in
+    the chain with nothing sent to the caller yet. Only once a first chunk
+    has been pulled successfully do we commit to that model for the rest of
+    the response — a failure after that point is a genuine mid-stream error,
+    which the caller (server.py) is responsible for handling gracefully
+    since some content may already be on the wire.
     ``extra_kwargs`` are forwarded to litellm exactly as in ``complete``."""
     fallback = config.get_fallback(model_name)
     chain = _candidate_chain(model_name, config)
@@ -105,12 +120,17 @@ async def stream(
                 stream=True,
                 **extra_kwargs,
             )
-            return response, candidate_name
+            first_chunk = await response.__anext__()
+        except StopAsyncIteration:
+            # Connected but produced an empty stream - not usable, try the next.
+            last_error = RuntimeError(f"'{candidate_name}' returned an empty stream.")
+            continue
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             if not _should_fallback(exc, fallback):
                 raise
             continue
+        return _prepend(first_chunk, response), candidate_name
 
     raise NoModelsAvailableError(
         f"All models in the fallback chain for '{model_name}' failed to start a stream. Last error: {last_error}"

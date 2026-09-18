@@ -121,6 +121,15 @@ class ModelConfig(BaseModel):
             "for tool-heavy work."
         ),
     )
+    rate_limit_per_minute: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Per-model cap on requests/minute to /v1/chat/completions, keyed by "
+            "client address. Unset means no per-model limit (the server-wide "
+            "default in ServerConfig.default_rate_limit_per_minute still applies)."
+        ),
+    )
 
     def litellm_id(self) -> str:
         """The string passed to litellm.completion(model=...).
@@ -280,6 +289,14 @@ class MCPConfig(BaseModel):
 class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 4000
+    default_rate_limit_per_minute: int = Field(
+        default=20,
+        ge=1,
+        description=(
+            "Requests/minute allowed on /v1/chat/completions per client address, "
+            "for any model that doesn't set its own rate_limit_per_minute."
+        ),
+    )
 
 
 class Config(BaseModel):

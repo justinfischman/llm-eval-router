@@ -16,6 +16,8 @@ dependencies = [
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.30.0",
     "mcp>=2.1.0",
+    "slowapi>=0.1.10",
+    "limits>=3.13.0",
 ]
 
 [project.optional-dependencies]
