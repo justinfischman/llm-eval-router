@@ -34,6 +34,7 @@ from llm_eval_router.config import (
     load_config,
     save_config,
 )
+from llm_eval_router.logging_config import configure_logging
 from llm_eval_router.security import mask_secret
 
 app = typer.Typer(
@@ -72,11 +73,33 @@ def _version_callback(value: bool) -> None:
 
 @app.callback()
 def main(
+    ctx: typer.Context,
     version: Optional[bool] = typer.Option(
         None, "--version", callback=_version_callback, is_eager=True, help="Print the version and exit."
     ),
+    log_level: Optional[str] = typer.Option(
+        None,
+        "--log-level",
+        help="DEBUG, INFO, WARNING, ERROR or CRITICAL. Also settable via LLM_EVAL_ROUTER_LOG_LEVEL. "
+        "Overrides config.yaml's server.log_level for this invocation.",
+    ),
+    verbose: bool = typer.Option(
+        False, "--verbose", "-v", help="Shorthand for --log-level DEBUG."
+    ),
 ) -> None:
     """llm-eval-router: semantic-routing CLI proxy across multiple LLMs."""
+    # Every CLI invocation goes through here first, so this is the one place
+    # that needs to configure logging - including for commands used to
+    # debug a live problem (`mcp call`, `mcp test`) where the whole point
+    # is having a durable log of what happened, not just what scrolled past
+    # in the terminal. An explicit --log-level/--verbose here is stashed on
+    # the context so `serve` (which otherwise prefers config.yaml's own
+    # server.log_level) knows a CLI override should win instead.
+    explicit_level = "DEBUG" if verbose else log_level
+    ctx.obj = {"log_level_override": explicit_level}
+    log_file = configure_logging(level=explicit_level)
+    if explicit_level:
+        console.print(f"[dim]Logging to {log_file}[/dim]")
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +119,7 @@ def init() -> None:
 
 @app.command()
 def serve(
+    ctx: typer.Context,
     host: Optional[str] = typer.Option(None, help="Override the configured host."),
     port: Optional[int] = typer.Option(None, help="Override the configured port."),
 ) -> None:
@@ -115,6 +139,14 @@ def serve(
         cfg.server.host = host
     if port:
         cfg.server.port = port
+
+    # A --log-level/--verbose given on the top-level command wins; otherwise
+    # config.yaml's server.log_level applies. run_server() re-configures
+    # logging itself (force=True there) precisely so this override can take
+    # effect even though `main()` already configured logging once above.
+    override = (ctx.obj or {}).get("log_level_override")
+    if override:
+        cfg.server.log_level = override
 
     console.print(
         f"[bold]Starting proxy[/bold] on http://{cfg.server.host}:{cfg.server.port} "
