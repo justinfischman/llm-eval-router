@@ -188,7 +188,14 @@ class MCPServerConfig(BaseModel):
         default_factory=dict,
         description="Extra environment for the subprocess (stdio only). Values may use 'env:'/'cmd:' pointers.",
     )
-    cwd: Optional[str] = Field(default=None, description="Working directory for the subprocess (stdio only).")
+    cwd: Optional[str] = Field(
+        default=None,
+        description=(
+            "Working directory for the subprocess (stdio only). Defaults to this "
+            "machine's actual home directory if unset - a server never silently "
+            "inherits the router process's own ambient cwd."
+        ),
+    )
 
     # -- http / sse transport ---------------------------------------------
     url: Optional[str] = Field(default=None, description="Endpoint URL (http/sse only).")

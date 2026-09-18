@@ -14,6 +14,7 @@ protocol directly, so they are what the HTTP/SSE branches return.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Union
 
 import httpx2
@@ -56,12 +57,27 @@ def build_transport(server: MCPServerConfig) -> Transport:
             for arg in server.args
         ]
         # Inherit the parent environment so PATH (and therefore npx/uvx)
-        # resolves, then layer the server's own vars on top.
+        # resolves, then layer the server's own vars on top. HOME defaults to
+        # this process's actual home directory (same fallback as `cwd`
+        # below) so a server never inherits a stray/incorrect HOME either -
+        # still overridable per-server via `env`.
+        home = str(Path.home())
+        env_with_defaults = {**os.environ, "HOME": home, **env}
+
+        # A server with no explicit `cwd` used to inherit whatever ambient
+        # working directory *this router process* happened to have at
+        # launch (e.g. `/` under a service manager, or another user's home
+        # if started in an unexpected context) - invisible until a
+        # file-dependent tool silently read/wrote in the wrong place.
+        # Defaulting to this process's real home directory means a stdio
+        # server always gets an explicit, sane cwd unless one is set.
+        cwd = server.cwd if server.cwd is not None else home
+
         return StdioServerParameters(
             command=server.command,
             args=args,
-            env={**os.environ, **env},
-            cwd=server.cwd,
+            env=env_with_defaults,
+            cwd=cwd,
         )
 
     if not server.url:  # pragma: no cover - guarded by config validation
