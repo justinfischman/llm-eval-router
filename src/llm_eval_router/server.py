@@ -12,10 +12,18 @@ is passed through end-to-end: `tools`/`tool_choice` on the request reach
 the underlying model via litellm, and any `tool_calls` the model emits are
 carried back out in the response — both for a single completion and for
 each streamed chunk.
+
+When MCP is enabled, the server additionally acts as a bidirectional
+gateway. Inbound, tools aggregated from every configured MCP server are
+offered to the routed model and executed here, so a plain OpenAI client gets
+one finished answer without speaking MCP. Outbound, that same aggregate is
+re-published as a single MCP server at `/mcp`.
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import re
 import time
 import uuid
@@ -28,6 +36,8 @@ from pydantic import BaseModel, Field
 from llm_eval_router import llm_client
 from llm_eval_router.config import Config, load_config
 from llm_eval_router.router import select_model
+
+logger = logging.getLogger(__name__)
 
 # Reserved model name a client can select to mean "let semantic routing
 # decide" instead of pinning a specific configured model. Needed because
@@ -130,6 +140,20 @@ class ChatCompletionResponse(BaseModel):
     usage: Usage
 
 
+class ToolCallRequest(BaseModel):
+    """Body for POST /v1/tools/call."""
+
+    name: str = Field(
+        ...,
+        description="Qualified ('git.status') or wire ('git__status') tool name.",
+    )
+    arguments: dict = Field(default_factory=dict, description="Tool arguments.")
+    model: Optional[str] = Field(
+        default=None,
+        description="Enforce this model's tool policy for the call, if given.",
+    )
+
+
 def _serialize_tool_calls(tool_calls: Any) -> Optional[List[dict]]:
     """Normalize litellm's tool_call objects into plain OpenAI-shape dicts.
 
@@ -198,18 +222,100 @@ def _extra_completion_kwargs(req: "ChatCompletionRequest") -> dict:
 
 
 def create_app(config: Optional[Config] = None) -> FastAPI:
+    cfg = config or load_config()
+    mcp_enabled = cfg.mcp.enabled and bool(cfg.mcp.servers)
+
+    # The gateway, its aggregate MCP server and the session manager are all
+    # built per-app rather than as module-level singletons: the SDK's session
+    # manager may only be run once per instance, and create_app() is called
+    # repeatedly (every test, every `serve` invocation).
+    gateway = None
+    session_manager = None
+    mcp_asgi_app = None
+    if mcp_enabled:
+        from llm_eval_router.mcp_gateway.gateway import MCPGateway
+
+        gateway = MCPGateway(cfg.mcp)
+
+        if cfg.mcp.expose_endpoint:
+            from mcp.server.streamable_http_manager import (
+                StreamableHTTPASGIApp,
+                StreamableHTTPSessionManager,
+            )
+
+            from llm_eval_router.mcp_gateway.expose import build_aggregate_server
+
+            # Built here (not via `Server.streamable_http_app()`) so the
+            # session manager is ours to run inside FastAPI's lifespan.
+            aggregate = build_aggregate_server(gateway)
+            session_manager = StreamableHTTPSessionManager(app=aggregate)
+            mcp_asgi_app = StreamableHTTPASGIApp(session_manager)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        """Connect MCP servers on startup, tear them down on shutdown.
+
+        A failure here is logged and swallowed: the router's core job is
+        proxying completions, and that must keep working even if every MCP
+        server is unreachable.
+        """
+        if gateway is not None:
+            try:
+                statuses = await gateway.start()
+                connected = [s for s in statuses if s.connected]
+                total_tools = sum(s.tool_count for s in connected)
+                logger.info(
+                    "MCP gateway ready: %d/%d server(s), %d tool(s).",
+                    len(connected),
+                    len(statuses),
+                    total_tools,
+                )
+                for status in statuses:
+                    if not status.connected:
+                        logger.warning(
+                            "MCP server '%s' unavailable: %s", status.name, status.error
+                        )
+            except Exception as exc:  # noqa: BLE001 - never block startup
+                logger.error("MCP gateway failed to start: %s", exc)
+
+        if session_manager is not None:
+            async with session_manager.run():
+                yield
+        else:
+            yield
+
+        if gateway is not None:
+            with contextlib.suppress(Exception):
+                await gateway.aclose()
+
     app = FastAPI(
         title="llm-eval-router",
         description="Local semantic-routing proxy in front of multiple LLM backends. "
         "All endpoints use a single OpenAI-compatible chat-completion shape, "
-        "including tool/function calling passthrough.",
+        "including tool/function calling passthrough. Aggregated MCP tools are "
+        "executed server-side and re-exposed at /mcp.",
         version="0.1.0",
+        lifespan=lifespan,
     )
-    app.state.config = config or load_config()
+    app.state.config = cfg
+    app.state.gateway = gateway
+
+    if mcp_asgi_app is not None:
+        # Mounted rather than routed: the streamable-http transport needs the
+        # raw ASGI scope for GET (SSE), POST and DELETE on the same path.
+        app.mount("/mcp", mcp_asgi_app)
 
     @app.get("/health", summary="Liveness check")
     async def health():
-        return {"status": "ok"}
+        mcp_status: dict = {"enabled": mcp_enabled}
+        if gateway is not None:
+            statuses = gateway.statuses
+            mcp_status.update(
+                servers_connected=sum(1 for s in statuses if s.connected),
+                servers_total=len(statuses),
+                tools=len(gateway.tools()),
+            )
+        return {"status": "ok", "mcp": mcp_status}
 
     @app.get("/v1/models", summary="List configured models")
     async def list_models():
@@ -236,6 +342,61 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 }
                 for m in cfg.models
             ],
+        }
+
+    @app.get("/v1/tools", summary="List aggregated MCP tools")
+    async def list_tools(model: Optional[str] = None):
+        """Every aggregated tool, optionally filtered to what `model` may call."""
+        if gateway is None:
+            return {"object": "list", "data": [], "mcp_enabled": False}
+
+        from llm_eval_router.mcp_gateway.policy import resolve_policy
+
+        policy = resolve_policy(app.state.config, model) if model else None
+        return {
+            "object": "list",
+            "mcp_enabled": True,
+            "data": [
+                {
+                    "name": t.qualified_name,
+                    "wire_name": t.wire_name,
+                    "server": t.server,
+                    "description": t.description,
+                    "input_schema": t.tool.input_schema,
+                    "permitted": policy.permits(t.qualified_name) if policy else True,
+                }
+                for t in gateway.tools()
+            ],
+        }
+
+    @app.post("/v1/tools/call", summary="Invoke an aggregated MCP tool directly")
+    async def call_tool(req: ToolCallRequest):
+        """Call one tool by name, bypassing the model. Useful for debugging.
+
+        If `model` is given, that model's policy is enforced — so this endpoint
+        can't be used to escape a restriction the model itself has.
+        """
+        if gateway is None:
+            raise HTTPException(404, "MCP is not enabled on this server.")
+
+        if req.model:
+            from llm_eval_router.mcp_gateway.policy import resolve_policy
+
+            tool = gateway.get(req.name)
+            qualified = tool.qualified_name if tool else req.name
+            policy = resolve_policy(app.state.config, req.model)
+            if not policy.permits(qualified):
+                raise HTTPException(
+                    403,
+                    f"Tool '{qualified}' is not permitted for model '{req.model}'.",
+                )
+
+        result = await gateway.call_tool(req.name, req.arguments)
+        return {
+            "name": result.qualified_name,
+            "content": result.text,
+            "structured_content": result.structured,
+            "is_error": result.is_error,
         }
 
     @app.post(
@@ -267,13 +428,43 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+        # Server-side tool execution. Only engaged when MCP is on, the routed
+        # model is actually allowed to use tools, and the request isn't
+        # streamed — a streamed response can't be paused mid-flight to run a
+        # tool and resume. Everything else takes the original passthrough
+        # path unchanged.
         if req.stream:
             return await _stream_response(messages, model_name, cfg, extra_kwargs)
 
-        try:
-            response, routed_model = await llm_client.complete(messages, model_name, cfg, **extra_kwargs)
-        except llm_client.NoModelsAvailableError as exc:
-            raise HTTPException(502, str(exc)) from exc
+        tool_outcome = None
+        if gateway is not None:
+            from llm_eval_router.mcp_gateway.loop import ToolLoop
+            from llm_eval_router.mcp_gateway.policy import resolve_policy
+
+            policy = resolve_policy(cfg, model_name)
+            if policy.tools_enabled and gateway.tools():
+                # The loop owns the `tools` argument: it merges the MCP
+                # schemas with whatever the caller sent, so passing ours
+                # through extra_kwargs as well would duplicate them.
+                loop_kwargs = {k: v for k, v in extra_kwargs.items() if k != "tools"}
+                try:
+                    tool_outcome = await ToolLoop(gateway, cfg).run(
+                        messages,
+                        model_name,
+                        policy,
+                        extra_tools=req.tools,
+                        **loop_kwargs,
+                    )
+                except llm_client.NoModelsAvailableError as exc:
+                    raise HTTPException(502, str(exc)) from exc
+
+        if tool_outcome is not None:
+            response, routed_model = tool_outcome.response, tool_outcome.model_name
+        else:
+            try:
+                response, routed_model = await llm_client.complete(messages, model_name, cfg, **extra_kwargs)
+            except llm_client.NoModelsAvailableError as exc:
+                raise HTTPException(502, str(exc)) from exc
 
         choice = response.choices[0]
         usage = getattr(response, "usage", None)

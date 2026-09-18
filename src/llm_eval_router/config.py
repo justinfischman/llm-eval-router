@@ -11,7 +11,7 @@ import os
 import stat
 from enum import Enum
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -54,6 +54,28 @@ class Tier(str, Enum):
     FREE = "free"
 
 
+class Purpose(str, Enum):
+    """What a model is *for*, beyond raw routing.
+
+    Used to pick specialised models for internal jobs — e.g. the
+    ``SUMMARIZE`` model compresses oversized MCP tool output before it is
+    fed back to the model that requested the tool call.
+    """
+
+    GENERAL = "general"
+    TOOL_EXEC = "tool_exec"
+    SUMMARIZE = "summarize"
+    MEMORY = "memory"
+
+
+class MCPTransport(str, Enum):
+    """How to reach an MCP server."""
+
+    STDIO = "stdio"  # launch a subprocess and speak MCP over its stdin/stdout
+    HTTP = "http"    # streamable-http endpoint
+    SSE = "sse"      # legacy server-sent-events endpoint
+
+
 # HTTP status codes it actually makes sense to retry/fall back on.
 RETRYABLE_STATUS = Literal[408, 425, 429, 500, 502, 503, 504]
 
@@ -82,6 +104,23 @@ class ModelConfig(BaseModel):
     )
     api_base: Optional[str] = Field(default=None, description="Custom API base URL, e.g. for Ollama or Azure.")
     tier: Tier = Field(default=Tier.STANDARD, description="Display label — cheap/fast/standard/premium/local.")
+    supports_tools: bool = Field(
+        default=True,
+        description=(
+            "Whether this model can handle tool/function-calling. Set False for "
+            "models that error or hallucinate when handed tool schemas — MCP tools "
+            "are then never injected for it. This flag is authoritative; no runtime "
+            "capability probing is performed."
+        ),
+    )
+    purpose: Optional[Purpose] = Field(
+        default=None,
+        description=(
+            "Optional specialisation. A model with purpose 'summarize' is used to "
+            "compress oversized MCP tool output; 'tool_exec' marks a model preferred "
+            "for tool-heavy work."
+        ),
+    )
 
     def litellm_id(self) -> str:
         """The string passed to litellm.completion(model=...).
@@ -120,6 +159,124 @@ class FallbackConfig(BaseModel):
     )
 
 
+class MCPServerConfig(BaseModel):
+    """A single MCP server this router can reach.
+
+    Either a ``stdio`` subprocess (``command`` + ``args``) or a networked
+    endpoint (``url``). Secrets in ``env``/``headers`` values support the same
+    ``env:VAR`` / ``cmd:<shell command>`` pointer forms as model API keys, so
+    ``config.yaml`` never has to contain a literal token.
+    """
+
+    name: str = Field(..., description="Unique, friendly name. Also the default tool namespace prefix.")
+    transport: MCPTransport = Field(..., description="stdio, http or sse.")
+    enabled: bool = Field(default=True, description="Disabled servers are never connected to.")
+
+    # -- stdio transport --------------------------------------------------
+    command: Optional[str] = Field(default=None, description="Executable to launch (stdio only), e.g. 'npx' or 'uvx'.")
+    args: List[str] = Field(default_factory=list, description="Arguments passed to `command` (stdio only).")
+    env: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Extra environment for the subprocess (stdio only). Values may use 'env:'/'cmd:' pointers.",
+    )
+    cwd: Optional[str] = Field(default=None, description="Working directory for the subprocess (stdio only).")
+
+    # -- http / sse transport ---------------------------------------------
+    url: Optional[str] = Field(default=None, description="Endpoint URL (http/sse only).")
+    headers: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Extra HTTP headers (http/sse only). Values may use 'env:'/'cmd:' pointers.",
+    )
+
+    timeout: float = Field(default=30.0, description="Per-request timeout in seconds.")
+    tool_prefix: Optional[str] = Field(
+        default=None,
+        description="Namespace for this server's tools. Defaults to `name`.",
+    )
+
+    @property
+    def namespace(self) -> str:
+        """The prefix qualifying this server's tool names."""
+        return self.tool_prefix or self.name
+
+    @model_validator(mode="after")
+    def _validate_transport_fields(self) -> "MCPServerConfig":
+        """Each transport needs its own fields — fail loudly on a mismatch."""
+        if self.transport == MCPTransport.STDIO:
+            if not self.command:
+                raise ValueError(f"MCP server '{self.name}' uses stdio transport and requires 'command'.")
+            if self.url:
+                raise ValueError(f"MCP server '{self.name}' uses stdio transport; 'url' is not applicable.")
+        else:
+            if not self.url:
+                raise ValueError(
+                    f"MCP server '{self.name}' uses {self.transport.value} transport and requires 'url'."
+                )
+            if self.command:
+                raise ValueError(
+                    f"MCP server '{self.name}' uses {self.transport.value} transport; "
+                    "'command' is not applicable."
+                )
+        return self
+
+
+class ToolPolicyConfig(BaseModel):
+    """Which MCP tools a given model is allowed to call.
+
+    Patterns are matched against qualified tool names (``server.tool``) and
+    support trailing wildcards: ``*`` (everything), ``server.*`` (a whole
+    server) or an exact ``server.tool``. ``deny`` always beats ``allow``.
+    """
+
+    model: str = Field(..., description="Model name this policy applies to, or '*' for the default policy.")
+    allow: List[str] = Field(
+        default_factory=lambda: ["*"],
+        description="Patterns granting access, e.g. ['git.*', 'fetch.fetch'].",
+    )
+    deny: List[str] = Field(
+        default_factory=list,
+        description="Patterns revoking access. Evaluated after `allow` — deny always wins.",
+    )
+    max_iterations: int = Field(
+        default=8,
+        ge=1,
+        description="Maximum tool-call rounds before the loop stops and returns what it has.",
+    )
+
+
+class MCPConfig(BaseModel):
+    """Top-level MCP gateway settings."""
+
+    enabled: bool = Field(default=False, description="Master switch for all MCP behaviour.")
+    servers: List[MCPServerConfig] = Field(default_factory=list)
+    tool_policies: List[ToolPolicyConfig] = Field(default_factory=list)
+    expose_endpoint: bool = Field(
+        default=True,
+        description="Serve the aggregated tool set as one MCP server at /mcp.",
+    )
+    connect_timeout: float = Field(
+        default=20.0,
+        description="Seconds to wait for a server to connect before skipping it at startup.",
+    )
+    max_tool_result_chars: int = Field(
+        default=16000,
+        description=(
+            "Tool results longer than this are summarized by the model whose purpose "
+            "is 'summarize' (or truncated if no such model is configured)."
+        ),
+    )
+
+    def get_server(self, name: str) -> Optional[MCPServerConfig]:
+        return next((s for s in self.servers if s.name == name), None)
+
+    def policy_for(self, model_name: str) -> Optional[ToolPolicyConfig]:
+        """The most specific policy for a model: exact match, else '*'."""
+        exact = next((p for p in self.tool_policies if p.model == model_name), None)
+        if exact is not None:
+            return exact
+        return next((p for p in self.tool_policies if p.model == "*"), None)
+
+
 class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 4000
@@ -140,6 +297,7 @@ class Config(BaseModel):
         description="HuggingFace encoder model used by the 'intent' routing strategy. Must be a full HF Hub repo id (namespace/model).",
     )
     server: ServerConfig = Field(default_factory=ServerConfig)
+    mcp: MCPConfig = Field(default_factory=MCPConfig)
 
     # -- convenience lookups --------------------------------------------
     def get_model(self, name: str) -> Optional[ModelConfig]:
@@ -147,6 +305,10 @@ class Config(BaseModel):
 
     def get_fallback(self, model_name: str) -> Optional[FallbackConfig]:
         return next((f for f in self.fallbacks if f.model == model_name), None)
+
+    def get_model_by_purpose(self, purpose: Purpose) -> Optional[ModelConfig]:
+        """First model declaring the given purpose, if any."""
+        return next((m for m in self.models if m.purpose == purpose), None)
 
     # -- cross-field validation ------------------------------------------
     @model_validator(mode="after")
@@ -181,6 +343,20 @@ class Config(BaseModel):
                     raise ValueError(
                         f"fallback chain for '{fb.model}' references unknown model '{fm}'."
                     )
+
+        # MCP: server names must be unique, and policies must target real models.
+        server_names = [s.name for s in self.mcp.servers]
+        duplicates = {n for n in server_names if server_names.count(n) > 1}
+        if duplicates:
+            raise ValueError(
+                f"duplicate MCP server name(s): {', '.join(sorted(duplicates))}."
+            )
+
+        for policy in self.mcp.tool_policies:
+            if policy.model != "*" and policy.model not in names:
+                raise ValueError(
+                    f"tool policy references unknown model '{policy.model}'."
+                )
 
         return self
 

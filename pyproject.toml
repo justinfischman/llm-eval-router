@@ -15,6 +15,7 @@ dependencies = [
     "semantic-router[local]>=0.1.0",
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.30.0",
+    "mcp>=2.1.0",
 ]
 
 [project.optional-dependencies]

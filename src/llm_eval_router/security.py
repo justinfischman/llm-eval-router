@@ -29,6 +29,62 @@ CMD_PREFIX = "cmd:"
 CMD_TIMEOUT_SECONDS = 10
 
 
+def resolve_secret(value: str, *, context: str) -> str:
+    """Resolve a single ``env:``/``cmd:`` pointer (or literal) to its value.
+
+    Shared by model API keys and MCP server headers/env values. ``context``
+    is only used to build a helpful error message, e.g.
+    ``"MCP server 'ctx7' header 'Authorization'"``.
+    """
+    if value.startswith(ENV_PREFIX):
+        var_name = value[len(ENV_PREFIX):]
+        resolved = os.environ.get(var_name)
+        if not resolved:
+            raise RuntimeError(
+                f"{context} expects its value in environment variable "
+                f"'{var_name}', but it is not set in this shell."
+            )
+        return resolved
+
+    if value.startswith(CMD_PREFIX):
+        command = value[len(CMD_PREFIX):]
+        try:
+            result = subprocess.run(
+                command,
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=CMD_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"{context} command timed out after {CMD_TIMEOUT_SECONDS}s: {command}"
+            ) from exc
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"{context} command failed (exit {result.returncode}): "
+                f"{command}\n{result.stderr.strip()}"
+            )
+        resolved = result.stdout.strip()
+        if not resolved:
+            raise RuntimeError(f"{context} command produced no output: {command}")
+        return resolved
+
+    return value
+
+
+def resolve_mapping(mapping: dict, *, context: str) -> dict:
+    """Resolve every value in a str->str mapping via :func:`resolve_secret`.
+
+    Used for MCP ``headers`` and ``env`` blocks so a token can live in the
+    keychain instead of config.yaml. Nothing is cached — each call re-resolves.
+    """
+    return {
+        key: resolve_secret(value, context=f"{context} '{key}'")
+        for key, value in mapping.items()
+    }
+
+
 def resolve_api_key(model: ModelConfig) -> Optional[str]:
     """Resolve a model's configured API key to its real value.
 
