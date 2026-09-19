@@ -11,7 +11,7 @@ import os
 import stat
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -119,6 +119,25 @@ class ModelConfig(BaseModel):
             "Optional specialisation. A model with purpose 'summarize' is used to "
             "compress oversized MCP tool output; 'tool_exec' marks a model preferred "
             "for tool-heavy work."
+        ),
+    )
+    escalation_tier: Optional[str] = Field(
+        default=None,
+        description=(
+            "Free-form label (e.g. '0.6b', '14b') used only to key "
+            "OrchestratorConfig.retry_before_escalate — how many failed validator "
+            "attempts this model gets before the orchestrator escalates instead of "
+            "retrying. Unset means a retry budget of 0 (escalate on first failure)."
+        ),
+    )
+    extra_params: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Extra keyword arguments merged into every completion/stream call for this "
+            "model, for provider-specific options litellm passes through as-is — e.g. "
+            "{'think': false} to disable an Ollama reasoning model's thinking mode (a "
+            "prompt-embedded '/no_think' directive is NOT reliable for this; this request "
+            "parameter is). Caller-supplied kwargs on a given call win over these on conflict."
         ),
     )
     rate_limit_per_minute: Optional[int] = Field(
@@ -293,6 +312,82 @@ class MCPConfig(BaseModel):
         return next((p for p in self.tool_policies if p.model == "*"), None)
 
 
+class LockConfig(BaseModel):
+    """Advisory-lock settings guarding the orchestrator's memory-graph writes."""
+
+    backend: Literal["file"] = Field(
+        default="file", description="Only 'file' today; kept explicit for a future backend."
+    )
+    path: str = Field(
+        default="~/.llm-eval-router/orchestrator/locks",
+        description="Directory holding one lock file per key. Created if missing.",
+    )
+    scope: Literal["per_root_task", "global"] = Field(
+        default="per_root_task",
+        description=(
+            "'per_root_task' (default): only siblings inside the same recursive task "
+            "tree ever contend for a lock. 'global': every orchestration run shares "
+            "one lock — usually not what you want."
+        ),
+    )
+    timeout_seconds: float = Field(default=5.0, description="How long to wait for the lock before raising.")
+    stale_after_seconds: float = Field(
+        default=300.0,
+        description=(
+            "A lock file older than this is reclaimed as presumed-abandoned (e.g. left by a "
+            "crashed process). Must comfortably exceed the longest gap you expect between "
+            "two lock acquisitions in a normal run — the lock is only held around brief "
+            "memory-graph writes, not around slow model calls, but a slow local model between "
+            "two writes still widens that gap. Too low reclaims a live, well-behaved lock; "
+            "harmless here since the reclaim only fires when nothing is still waiting on the "
+            "flock itself, but still worth setting generously to avoid the noise."
+        ),
+    )
+
+
+class OrchestratorMemoryConfig(BaseModel):
+    """Entity/relation type names used when writing the task-tree trace and
+    file-dependency manifest to the configured memory MCP server. Nothing
+    about these names is hardcoded in the orchestrator's code — change them
+    freely, e.g. to align with an existing taxonomy."""
+
+    entity_type_task: str = "task_node"
+    entity_type_file: str = "file"
+    relation_parent_child: str = "parent_of"
+    relation_modifies: str = "modifies"
+    relation_invalidates: str = "invalidates"
+
+
+class OrchestratorConfig(BaseModel):
+    """Settings for the recursive task orchestrator (see the `orchestrator`
+    package and its MCP server). Disabled by default so an existing setup
+    with no orchestrator server configured is unaffected."""
+
+    enabled: bool = Field(default=False, description="Master switch. The orchestrator MCP server refuses to run any task while false.")
+    model: Optional[str] = Field(
+        default=None,
+        description=(
+            "Name of the configured model that does the planning/decomposition step. "
+            "Its retry/fallback behaviour reuses the existing `fallbacks` mechanism — "
+            "no separate fallback list here."
+        ),
+    )
+    max_depth: int = Field(default=4, ge=1, description="Recursive escalation depth cap before the orchestrator gives up and surfaces the failure.")
+    status_field: str = Field(
+        default="status",
+        description="Name of the structured status field every specialist prompt must return (e.g. 'ok', 'missing_input').",
+    )
+    retry_before_escalate: Dict[str, int] = Field(
+        default_factory=dict,
+        description="Retry budget per ModelConfig.escalation_tier label before escalating on a validator failure. Missing tiers default to 0.",
+    )
+    memory_server: str = Field(
+        default="memory", description="Name of the configured MCP server (in mcp.servers) used to store the task-tree trace and manifest."
+    )
+    memory: OrchestratorMemoryConfig = Field(default_factory=OrchestratorMemoryConfig)
+    lock: LockConfig = Field(default_factory=LockConfig)
+
+
 class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 4000
@@ -337,6 +432,7 @@ class Config(BaseModel):
     )
     server: ServerConfig = Field(default_factory=ServerConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
+    orchestrator: OrchestratorConfig = Field(default_factory=OrchestratorConfig)
 
     # -- convenience lookups --------------------------------------------
     def get_model(self, name: str) -> Optional[ModelConfig]:
@@ -395,6 +491,20 @@ class Config(BaseModel):
             if policy.model != "*" and policy.model not in names:
                 raise ValueError(
                     f"tool policy references unknown model '{policy.model}'."
+                )
+
+        # Orchestrator: only checked while enabled, so a disabled/default
+        # orchestrator block never blocks loading an otherwise-valid config.
+        if self.orchestrator.enabled:
+            if not self.orchestrator.model:
+                raise ValueError("orchestrator.enabled is true but orchestrator.model is unset.")
+            if self.orchestrator.model not in names:
+                raise ValueError(
+                    f"orchestrator.model '{self.orchestrator.model}' does not match any configured model name."
+                )
+            if self.mcp.get_server(self.orchestrator.memory_server) is None:
+                raise ValueError(
+                    f"orchestrator.memory_server '{self.orchestrator.memory_server}' is not a configured MCP server."
                 )
 
         return self

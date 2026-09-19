@@ -7,6 +7,8 @@ instead, so a single overloaded provider doesn't waste the request.
 """
 from __future__ import annotations
 
+import logging
+import re
 from typing import Any, AsyncIterator, List, Optional, Tuple
 
 import litellm
@@ -14,6 +16,20 @@ from litellm.exceptions import RateLimitError
 
 from llm_eval_router.config import Config, FallbackConfig, ModelConfig
 from llm_eval_router.security import resolve_api_key
+
+logger = logging.getLogger(__name__)
+
+# litellm prints a "Give Feedback / Get Help" + "LiteLLM.Info" banner
+# straight to stdout/stderr on a mapped exception, bypassing the logging
+# module entirely - so it shows up in a terminal but never in router.log,
+# and it prints even when the error is fully recoverable (e.g. a 429 this
+# module is about to transparently fall back past). That combination reads
+# as "litellm says there's an error but the logs show nothing wrong", which
+# is confusing precisely because nothing IS wrong once the fallback below
+# runs. Suppressed here; genuine unrecoverable failures still surface
+# normally, since this module already logs its own retryable/non-retryable
+# decision (see _should_fallback and the "falling back to" log line below).
+litellm.suppress_debug_info = True
 
 
 class NoModelsAvailableError(RuntimeError):
@@ -29,13 +45,47 @@ def _candidate_chain(model_name: str, config: Config) -> List[str]:
     return chain
 
 
+# Some providers' errors arrive as a class whose `status_code` is fixed by
+# the exception TYPE rather than what actually happened - litellm's own
+# `BadRequestError` reports 400 unconditionally, even when it's wrapping a
+# Gemini quota-exhausted response that was actually a 429
+# (RESOURCE_EXHAUSTED). Relying on `status_code` alone silently drops those
+# out of the fallback chain forever, since 400 never matches a
+# trigger_on_status list built around 429/500/503. As a second check (only
+# consulted when the class-level status_code didn't already match), the
+# exception's own message is scanned for markers of the *real* status it
+# describes - conservative in that it only fires for a status genuinely
+# configured as a trigger, and only augments the check, never widens what
+# counts as retryable beyond what the config already asked for.
+_STATUS_MARKERS = {
+    429: re.compile(r"\b429\b|RESOURCE_EXHAUSTED|rate.?limit", re.IGNORECASE),
+    500: re.compile(r"\b500\b|INTERNAL", re.IGNORECASE),
+    503: re.compile(r"\b503\b|UNAVAILABLE", re.IGNORECASE),
+}
+
+
+def _status_from_message(exc: Exception, triggers: List[int]) -> Optional[int]:
+    """Best-effort real status embedded in an exception's message, checked
+    only against codes the caller already configured as triggers."""
+    text = str(exc)
+    for code in triggers:
+        pattern = _STATUS_MARKERS.get(code)
+        if pattern is not None and pattern.search(text):
+            return code
+    return None
+
+
 def _should_fallback(exc: Exception, fallback: Optional[FallbackConfig]) -> bool:
     triggers = fallback.trigger_on_status if fallback else [429, 500, 503]
     status = getattr(exc, "status_code", None)
-    if status is not None:
-        return status in triggers
+    if status is not None and status in triggers:
+        return True
     # litellm raises a dedicated RateLimitError even when status_code isn't set
-    return isinstance(exc, RateLimitError) and 429 in triggers
+    if isinstance(exc, RateLimitError) and 429 in triggers:
+        return True
+    # Fall through to message-sniffing only when the class-level status
+    # didn't already resolve this - see _STATUS_MARKERS docstring above.
+    return _status_from_message(exc, triggers) is not None
 
 
 async def complete(
@@ -65,6 +115,9 @@ async def complete(
             last_error = exc
             if not _should_fallback(exc, fallback):
                 raise
+            next_candidate = chain[chain.index(candidate_name) + 1] if candidate_name != chain[-1] else None
+            if next_candidate:
+                logger.warning("'%s' failed (%s); falling back to '%s'.", candidate_name, exc, next_candidate)
             continue
 
     raise NoModelsAvailableError(
@@ -73,12 +126,13 @@ async def complete(
 
 
 async def _call_one(model: ModelConfig, messages: list, **extra_kwargs: Any):
+    merged = {**model.extra_params, **extra_kwargs}
     return await litellm.acompletion(
         model=model.litellm_id(),
         messages=messages,
         api_key=resolve_api_key(model),
         api_base=model.api_base,
-        **extra_kwargs,
+        **merged,
     )
 
 
@@ -112,13 +166,14 @@ async def stream(
         if model is None:
             continue
         try:
+            merged = {**model.extra_params, **extra_kwargs}
             response = await litellm.acompletion(
                 model=model.litellm_id(),
                 messages=prompt_messages,
                 api_key=resolve_api_key(model),
                 api_base=model.api_base,
                 stream=True,
-                **extra_kwargs,
+                **merged,
             )
             first_chunk = await response.__anext__()
         except StopAsyncIteration:
@@ -129,6 +184,14 @@ async def stream(
             last_error = exc
             if not _should_fallback(exc, fallback):
                 raise
+            next_candidate = chain[chain.index(candidate_name) + 1] if candidate_name != chain[-1] else None
+            if next_candidate:
+                logger.warning(
+                    "'%s' failed to start a stream (%s); falling back to '%s'.",
+                    candidate_name,
+                    exc,
+                    next_candidate,
+                )
             continue
         return _prepend(first_chunk, response), candidate_name
 
