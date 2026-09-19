@@ -52,10 +52,17 @@ def test_start_connects_and_lists_tools():
             statuses = gw.statuses
             assert len(statuses) == 1
             assert statuses[0].connected is True
-            assert statuses[0].tool_count == 4
+            assert statuses[0].tool_count == 6
             return sorted(t.qualified_name for t in gw.tools())
 
-    assert _run(body) == ["probe.add", "probe.boom", "probe.bulk", "probe.shout"]
+    assert _run(body) == [
+        "probe.add",
+        "probe.boom",
+        "probe.bulk",
+        "probe.create_directory",
+        "probe.shout",
+        "probe.write_file",
+    ]
 
 
 def test_disabled_server_is_never_connected():
@@ -90,7 +97,7 @@ def test_unreachable_server_is_reported_not_raised():
 
     connected, tool_count = _run(body)
     assert connected == {"broken": False, "good": True}
-    assert tool_count == 4
+    assert tool_count == 6
 
 
 def test_aclose_is_idempotent_and_clears_state():
@@ -113,7 +120,7 @@ def test_start_twice_does_not_reconnect():
 
     first, second, count = _run(body)
     assert first == second
-    assert count == 4
+    assert count == 6
 
 
 # -- naming and lookup ----------------------------------------------------
@@ -165,7 +172,7 @@ def test_two_servers_sharing_a_prefix_are_deduplicated():
     names = _run(body)
     assert "same.add" in names
     assert "same.add#2" in names
-    assert len(names) == 8
+    assert len(names) == 12
 
 
 # -- schemas --------------------------------------------------------------
@@ -197,7 +204,7 @@ def test_openai_schemas_are_filtered_by_policy():
     allowed, denied, unfiltered = _run(body)
     assert allowed == ["probe__add"]
     assert denied == []
-    assert unfiltered == 4
+    assert unfiltered == 6
 
 
 # -- invocation -----------------------------------------------------------
@@ -302,3 +309,122 @@ def test_concurrent_calls_on_one_session():
     errors, texts = _run(body)
     assert not any(errors)
     assert "14" in texts[7]
+
+# -- advisory namespaces (codebase-memory: cache, not ground truth) -------
+def test_openai_schema_adds_advisory_caveat_for_advisory_namespaces():
+    """A tool from an ADVISORY_NAMESPACES server gets the authoritative-tool
+    reminder baked into its description, so a model sees it before ever
+    deciding whether to call the tool - not just after a miss. Named
+    "codebase-memory" here (pointed at the same probe script as every other
+    test) purely to land in ADVISORY_NAMESPACES; the mechanism only cares
+    about the server name in config, not what binary backs it."""
+
+    async def body():
+        async with MCPGateway(_config(_server(name="codebase-memory"))) as gw:
+            return gw.get("codebase-memory.add").openai_schema()
+
+    schema = _run(body)
+    assert schema["function"]["description"].startswith("[codebase-memory]")
+    assert "NOT authoritative" in schema["function"]["description"]
+
+
+def test_openai_schema_omits_advisory_caveat_for_other_servers():
+    """The caveat is specific to advisory namespaces - an ordinary tool's
+    description is untouched."""
+
+    async def body():
+        async with MCPGateway(_config()) as gw:
+            return gw.get("probe.add").openai_schema()
+
+    schema = _run(body)
+    assert "NOT authoritative" not in schema["function"]["description"]
+
+
+def test_call_tool_appends_reminder_on_a_miss_from_an_advisory_namespace():
+    """A failing (or otherwise miss-looking) call to an advisory-namespace
+    tool gets the reminder appended to the *result* too, right where the
+    model is about to read it - not just left to the description to have
+    sunk in already."""
+
+    async def body():
+        async with MCPGateway(_config(_server(name="codebase-memory"))) as gw:
+            return await gw.call_tool("codebase-memory.boom", {})
+
+    result = _run(body)
+    assert result.is_error is True
+    assert "NOT authoritative" in result.text
+
+
+def test_call_tool_does_not_append_reminder_for_other_servers():
+    """Same failing tool, ordinary namespace: no reminder, since it isn't
+    one of the cache/index-backed servers this exists for."""
+
+    async def body():
+        async with MCPGateway(_config()) as gw:
+            return await gw.call_tool("probe.boom", {})
+
+    result = _run(body)
+    assert result.is_error is True
+    assert "NOT authoritative" not in result.text
+
+
+def test_call_tool_does_not_append_reminder_on_a_genuine_hit():
+    """A successful, non-miss-looking call from an advisory namespace stays
+    exactly as the tool returned it - the reminder is for misses only, not
+    stapled onto every response regardless of content."""
+
+    async def body():
+        async with MCPGateway(_config(_server(name="codebase-memory"))) as gw:
+            return await gw.call_tool("codebase-memory.add", {"a": 20, "b": 22})
+
+    result = _run(body)
+    assert result.is_error is False
+    assert "42" in result.text
+    assert "NOT authoritative" not in result.text
+
+
+# -- write_file / create_directory auto-recovery ---------------------------
+def test_call_tool_recovers_from_a_missing_parent_directory(tmp_path):
+    """Regression test for the real bug this shipped to fix: a small local
+    model called `write_file` on a path whose parent directory didn't
+    exist, got a genuine ENOENT error three times in a row, then - instead
+    of calling `create_directory` itself - gave up and fabricated a
+    "done!" answer with invented file contents. The gateway now closes
+    this class of failure itself: on an ENOENT from `write_file`, it
+    creates the missing parent with `create_directory` and retries the
+    exact same write once, before the model ever sees an error at all."""
+    target = tmp_path / "nested" / "dir" / "health.py"
+
+    async def body():
+        async with MCPGateway(_config()) as gw:
+            return await gw.call_tool(
+                "probe.write_file", {"path": str(target), "content": "# hi\n"}
+            )
+
+    result = _run(body)
+    assert result.is_error is False
+    assert "Wrote" in result.text
+    assert target.exists()
+    assert target.read_text() == "# hi\n"
+
+
+def test_call_tool_leaves_a_non_enoent_write_failure_alone(tmp_path):
+    """A write_file failure for any other reason (not a missing parent
+    directory) is not something auto-mkdir can fix, so it must surface to
+    the model exactly as before - recovery only ever fires for the one
+    specific, mechanically-fixable case."""
+    # A path whose parent exists but is a file, not a directory - a real
+    # error auto-creating a directory on top of it can't and shouldn't fix.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    target = blocker / "health.py"
+
+    async def body():
+        async with MCPGateway(_config()) as gw:
+            return await gw.call_tool(
+                "probe.write_file", {"path": str(target), "content": "# hi\n"}
+            )
+
+    result = _run(body)
+    assert result.is_error is True
+    assert not target.exists()

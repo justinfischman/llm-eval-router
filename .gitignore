@@ -219,4 +219,5 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+.codebase-memory/.DS_Store
 .codebase-memory/

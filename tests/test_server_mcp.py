@@ -10,6 +10,7 @@ Two things matter most here:
 TestClient is used as a context manager throughout, because that is what
 triggers FastAPI's lifespan (and therefore the gateway's connect/shutdown).
 """
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +25,7 @@ from llm_eval_router.config import (
     MCPTransport,
     ModelConfig,
 )
-from llm_eval_router.server import create_app
+from llm_eval_router.server import _accumulate_tool_call_deltas, create_app
 
 PROBE = str(Path(__file__).parent / "mcp_probe_server.py")
 
@@ -79,6 +80,45 @@ class _ScriptedModel:
         self.calls.append({"messages": list(messages), "kwargs": kwargs})
         reply = self._replies.pop(0) if self._replies else _reply("done")
         return reply, model_name
+
+
+def _stream_chunk(content=None, tool_call_deltas=None, finish_reason=None):
+    """One streamed chunk, shaped like litellm's own (`chunk.choices[0].delta`
+    / `.finish_reason`)."""
+    delta = SimpleNamespace(content=content, tool_calls=tool_call_deltas)
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)])
+
+
+def _tool_call_delta(index, call_id=None, name=None, arguments=None):
+    """One streamed tool-call fragment. Tests here always send a whole call
+    in a single fragment (id + name + full arguments together) since the
+    accumulator's job of stitching multi-fragment calls back together is
+    exercised directly by its own unit coverage, not through the HTTP layer."""
+    function = None
+    if name is not None or arguments is not None:
+        function = SimpleNamespace(name=name, arguments=arguments)
+    return SimpleNamespace(index=index, id=call_id, type="function" if call_id else None, function=function)
+
+
+class _ScriptedStream:
+    """Like `_ScriptedModel`, but for `llm_client.stream`: each turn is a
+    list of chunks replayed as an async generator, one turn consumed per
+    call - so a scripted tool-call-then-answer exchange maps to two turns,
+    exactly like `_ScriptedModel`'s two replies for the non-streaming loop."""
+
+    def __init__(self, *turns):
+        self._turns = list(turns)
+        self.calls = []
+
+    async def __call__(self, messages, model_name, config, **kwargs):
+        self.calls.append({"messages": list(messages), "kwargs": kwargs})
+        turn = self._turns.pop(0) if self._turns else [_stream_chunk(content="done", finish_reason="stop")]
+
+        async def chunks():
+            for c in turn:
+                yield c
+
+        return chunks(), model_name
 
 
 def _completion(client: TestClient, **body):
@@ -152,7 +192,7 @@ def test_gateway_connects_during_lifespan():
 
     assert health["enabled"] is True
     assert health["servers_connected"] == 1
-    assert health["tools"] == 4
+    assert health["tools"] == 6
 
 
 def test_tools_endpoint_lists_aggregated_tools():
@@ -161,7 +201,14 @@ def test_tools_endpoint_lists_aggregated_tools():
 
     assert body["mcp_enabled"] is True
     by_name = {t["name"]: t for t in body["data"]}
-    assert set(by_name) == {"probe.add", "probe.boom", "probe.bulk", "probe.shout"}
+    assert set(by_name) == {
+        "probe.add",
+        "probe.boom",
+        "probe.bulk",
+        "probe.create_directory",
+        "probe.shout",
+        "probe.write_file",
+    }
 
     add = by_name["probe.add"]
     assert add["wire_name"] == "probe__add"
@@ -329,23 +376,61 @@ def test_completion_skips_the_loop_for_a_model_without_tool_support(monkeypatch)
     assert "tools" not in model.calls[0]["kwargs"]
 
 
-def test_streaming_bypasses_the_tool_loop(monkeypatch):
-    """A stream can't be paused to run a tool, so it takes the plain path."""
+# -- _accumulate_tool_call_deltas: reassembling streamed tool calls -------
+def test_accumulate_tool_call_deltas_stitches_true_incremental_fragments():
+    """The OpenAI-spec case: id/name arrive once, then arguments trickle in
+    as partial JSON pieces that only become valid once fully joined."""
+    acc: dict = {}
+    _accumulate_tool_call_deltas(acc, [_tool_call_delta(0, "call_1", "probe__add", '{"a"')])
+    _accumulate_tool_call_deltas(acc, [_tool_call_delta(0, arguments=': 20, ')])
+    _accumulate_tool_call_deltas(acc, [_tool_call_delta(0, arguments='"b": 22}')])
 
-    async def fake_stream(messages, model_name, config, **kwargs):
-        async def chunks():
-            yield SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        delta=SimpleNamespace(content="hello", tool_calls=None),
-                        finish_reason=None,
-                    )
-                ]
-            )
+    assert acc[0]["arguments"] == '{"a": 20, "b": 22}'
+    assert acc[0]["name"] == "probe__add"
+    assert acc[0]["id"] == "call_1"
 
-        return chunks(), model_name
 
-    monkeypatch.setattr(llm_client, "stream", fake_stream)
+def test_accumulate_tool_call_deltas_handles_a_backend_that_resends_the_whole_call():
+    """Regression test: some backends (observed with Ollama via litellm)
+    don't send incremental fragments at all - they resend the *complete*
+    arguments string on more than one chunk for the same index. Naive
+    concatenation used to glue two whole JSON objects together
+    (`{"a": 1}{"a": 1}`), which litellm's ollama transform then rejected
+    with `json.decoder.JSONDecodeError: Extra data`, surfacing to the
+    caller as an opaque APIConnectionError and killing the stream. The
+    accumulator must recognize the first resend as already-complete JSON
+    and replace rather than append on the next one.
+    """
+    acc: dict = {}
+    whole = '{"path": "apps/api-core"}'
+    _accumulate_tool_call_deltas(acc, [_tool_call_delta(0, "call_1", "filesystem__list_directory", whole)])
+    _accumulate_tool_call_deltas(acc, [_tool_call_delta(0, arguments=whole)])
+    _accumulate_tool_call_deltas(acc, [_tool_call_delta(0, arguments=whole)])
+
+    assert acc[0]["arguments"] == whole
+    json.loads(acc[0]["arguments"])  # must still be valid, parseable JSON
+
+
+def test_accumulate_tool_call_deltas_tracks_multiple_calls_independently():
+    acc: dict = {}
+    _accumulate_tool_call_deltas(
+        acc,
+        [
+            _tool_call_delta(0, "call_1", "probe__add", '{"a": 1}'),
+            _tool_call_delta(1, "call_2", "probe__shout", '{"text": "hi"}'),
+        ],
+    )
+
+    assert acc[0]["arguments"] == '{"a": 1}'
+    assert acc[1]["arguments"] == '{"text": "hi"}'
+
+
+def test_streaming_offers_mcp_tools_and_keeps_the_plain_finish_when_none_are_called(monkeypatch):
+    """No tool_calls at all: content streams straight through and finishes
+    normally, same as a plain passthrough stream - the tool-aware path just
+    offers the schemas either way, in case the model wants them."""
+    stream = _ScriptedStream([_stream_chunk(content="hello", finish_reason="stop")])
+    monkeypatch.setattr(llm_client, "stream", stream)
 
     with TestClient(create_app(_config(_mcp_config()))) as client:
         response = _completion(client, stream=True)
@@ -353,6 +438,62 @@ def test_streaming_bypasses_the_tool_loop(monkeypatch):
     assert response.status_code == 200
     assert "hello" in response.text
     assert "[DONE]" in response.text
+    assert "tools" in stream.calls[0]["kwargs"]
+
+
+def test_streaming_executes_tools_server_side(monkeypatch):
+    """Same guarantee as the non-streaming loop (see
+    test_completion_executes_tools_server_side), just delivered as one
+    continuous SSE response: the tool call is run server-side, between two
+    upstream turns, and never appears on the wire to the client."""
+    stream = _ScriptedStream(
+        [
+            _stream_chunk(
+                tool_call_deltas=[_tool_call_delta(0, "call_1", "probe__add", '{"a": 20, "b": 22}')],
+                finish_reason="tool_calls",
+            )
+        ],
+        [_stream_chunk(content="The sum is 42.", finish_reason="stop")],
+    )
+    monkeypatch.setattr(llm_client, "stream", stream)
+
+    with TestClient(create_app(_config(_mcp_config()))) as client:
+        response = _completion(client, stream=True)
+
+    assert response.status_code == 200
+    assert "The sum is 42." in response.text
+    assert "[DONE]" in response.text
+    # The intermediate tool call itself never reaches the client.
+    assert "probe__add" not in response.text
+    assert len(stream.calls) == 2
+
+    tool_messages = [m for m in stream.calls[1]["messages"] if m.get("role") == "tool"]
+    assert "42" in tool_messages[0]["content"]
+
+
+def test_streaming_returns_caller_tool_calls_for_the_client_to_run(monkeypatch):
+    """A call to the caller's own tool (not one of ours) can't be executed
+    here, so it's handed back as one consolidated delta and the stream ends
+    - mirroring test_completion_returns_caller_tool_calls_for_the_client_to_run."""
+    stream = _ScriptedStream(
+        [
+            _stream_chunk(
+                tool_call_deltas=[_tool_call_delta(0, "call_1", "client_tool", "{}")],
+                finish_reason="tool_calls",
+            )
+        ],
+    )
+    monkeypatch.setattr(llm_client, "stream", stream)
+
+    caller_tool = {"type": "function", "function": {"name": "client_tool", "parameters": {}}}
+    with TestClient(create_app(_config(_mcp_config()))) as client:
+        response = _completion(client, stream=True, tools=[caller_tool])
+
+    assert response.status_code == 200
+    assert "client_tool" in response.text
+    assert "[DONE]" in response.text
+    # Nothing for the router to execute, so the model is only asked once.
+    assert len(stream.calls) == 1
 
 
 # -- MCP enabled: the outbound /mcp endpoint ------------------------------

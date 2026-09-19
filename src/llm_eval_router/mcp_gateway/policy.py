@@ -23,6 +23,19 @@ from llm_eval_router.config import Config, ModelConfig, ToolPolicyConfig
 # provider should not get shell access just because it was routed a prompt.
 DANGEROUS_NAMESPACES = ("bash", "filesystem")
 
+# Servers whose results are a cache/index over the real filesystem, not the
+# filesystem itself - useful for a genuine semantic question ("where is X
+# implemented", "what calls Y"), but never proof that a file or directory
+# does or doesn't exist. An index can be missing for a project entirely, or
+# stale after files change; `bash`/`filesystem` always reflect what's
+# actually on disk right now. Tools on these servers are still offered
+# freely (they're not a permission concern the way DANGEROUS_NAMESPACES
+# is), but the gateway leans on this list twice: once to tell the model
+# up front, in the tool's own description, and once to tell it again if a
+# call ever comes back looking like a miss - see
+# ``mcp_gateway.gateway.ADVISORY_CAVEAT`` and ``MCPGateway.call_tool``.
+ADVISORY_NAMESPACES = ("codebase-memory",)
+
 
 def _matches(pattern: str, qualified_name: str) -> bool:
     """Does one pattern match a ``server.tool`` name?"""

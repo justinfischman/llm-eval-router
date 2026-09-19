@@ -44,6 +44,51 @@ def to_wire_name(qualified_name: str) -> str:
     return qualified_name.replace(".", WIRE_SEPARATOR)
 
 
+# Servers whose results are a cache/index over the real filesystem, not
+# ground truth about it — see ADVISORY_NAMESPACES's own docstring in
+# policy.py for the full reasoning. Imported here (rather than the other
+# way around) because this module is what actually builds tool
+# descriptions and handles call results; policy.py just classifies
+# namespaces, the same role it already plays for DANGEROUS_NAMESPACES.
+from llm_eval_router.mcp_gateway.policy import ADVISORY_NAMESPACES
+
+ADVISORY_CAVEAT = (
+    "Supplementary context only - NOT authoritative for whether a file or "
+    "directory exists. Reach for filesystem/bash first to check existence "
+    "or list contents; use this only afterward, to ask a genuine semantic "
+    "question (e.g. 'where is X implemented', 'what calls Y'). An empty, "
+    "zero-result, or 'not indexed' response here does not mean the files "
+    "are missing - it means this index has nothing to say, which is a "
+    "different thing. Verify with filesystem/bash before concluding "
+    "anything doesn't exist."
+)
+
+# Substrings that show up in this project's own advisory-namespace tools
+# when a call comes back empty - grounded in what codebase-memory actually
+# returns (`"results: 0"`, `"total_results: 0"` on a real but unmatched
+# query; `"not found or not indexed"` when the project was never indexed
+# at all), not a guess at some generic error format. A heuristic, not a
+# parser - a false negative here just means the model doesn't get the
+# extra nudge on a miss it might have spotted anyway from the numbers.
+_MISS_MARKERS = (
+    "results: 0",
+    "total_results: 0",
+    "not found or not indexed",
+    "no matches",
+    "0 results",
+)
+
+
+def _looks_like_a_miss(result: "ToolResult") -> bool:
+    """Whether an advisory-namespace tool's result reads like "nothing here"
+    - worth repeating the authoritative-tool reminder for, right at the
+    moment a model is most likely to (wrongly) treat it as settled."""
+    if result.is_error:
+        return True
+    lowered = result.text.lower()
+    return any(marker in lowered for marker in _MISS_MARKERS)
+
+
 @dataclass
 class GatewayTool:
     """One upstream tool, plus the identity it is exposed under."""
@@ -64,13 +109,21 @@ class GatewayTool:
     def openai_schema(self) -> Dict[str, Any]:
         """Render as an OpenAI/Ollama function-calling tool definition."""
         schema = self.tool.input_schema or {"type": "object", "properties": {}}
+        description = f"[{self.server}] {self.description}".strip()
+        if self.server in ADVISORY_NAMESPACES:
+            # Said once, up front, in the one place every model actually
+            # reads before deciding whether to call this tool at all - the
+            # description. The reactive half of this (a reminder on an
+            # actual miss) lives in MCPGateway.call_tool, since that's the
+            # only place a *result* is seen.
+            description = f"{description}\n\n{ADVISORY_CAVEAT}"
         return {
             "type": "function",
             "function": {
                 "name": self.wire_name,
                 # Prefix the origin so the model can tell two similarly named
                 # tools apart when several servers expose e.g. `search`.
-                "description": f"[{self.server}] {self.description}".strip(),
+                "description": description,
                 "parameters": schema,
             },
         }
@@ -395,6 +448,16 @@ class MCPGateway:
         started = time.monotonic()
         logger.info("Tool call start: '%s' args=%s", gateway_tool.qualified_name, arg_keys)
 
+        def _with_advisory_reminder(result: ToolResult) -> ToolResult:
+            """Applied to every outcome below (timeout, crash, or a normal
+            reply) - a miss from an advisory-namespace tool gets the
+            authoritative-tool reminder appended right onto the result text
+            the model is about to read, not just left to the tool's static
+            description to have already sunk in."""
+            if gateway_tool.server in ADVISORY_NAMESPACES and _looks_like_a_miss(result):
+                result.text = f"{result.text}\n\n[reminder] {ADVISORY_CAVEAT}"
+            return result
+
         try:
             result = await asyncio.wait_for(
                 connection.client.call_tool(gateway_tool.name, arguments or {}),
@@ -407,26 +470,62 @@ class MCPGateway:
                 time.monotonic() - started,
                 connection.config.timeout,
             )
-            return ToolResult(
-                qualified_name=gateway_tool.qualified_name,
-                text=(
-                    f"Tool '{gateway_tool.qualified_name}' timed out after "
-                    f"{connection.config.timeout}s."
-                ),
-                is_error=True,
+            return _with_advisory_reminder(
+                ToolResult(
+                    qualified_name=gateway_tool.qualified_name,
+                    text=(
+                        f"Tool '{gateway_tool.qualified_name}' timed out after "
+                        f"{connection.config.timeout}s."
+                    ),
+                    is_error=True,
+                )
             )
         except Exception as exc:  # noqa: BLE001 - surfaced to the model instead
             # The model only gets str(exc); the full traceback goes to the
             # log, which is the whole point - a tool crash used to leave no
             # server-side trace of what actually happened.
             logger.exception("Tool call failed: '%s'", gateway_tool.qualified_name)
-            return ToolResult(
-                qualified_name=gateway_tool.qualified_name,
-                text=f"Tool '{gateway_tool.qualified_name}' failed: {exc}",
-                is_error=True,
+            return _with_advisory_reminder(
+                ToolResult(
+                    qualified_name=gateway_tool.qualified_name,
+                    text=f"Tool '{gateway_tool.qualified_name}' failed: {exc}",
+                    is_error=True,
+                )
             )
 
         elapsed_ms = (time.monotonic() - started) * 1000
+        result_text = result_to_text(result)
+
+        if (
+            result.is_error
+            and gateway_tool.name == "write_file"
+            and "ENOENT" in result_text
+            and isinstance(arguments, dict)
+            and arguments.get("path")
+        ):
+            # Not restricted to a specific server by name - any MCP server
+            # exposing sibling `write_file` / `create_directory` tools with
+            # this exact split of responsibility (write_file does not
+            # create parent directories, create_directory does) gets the
+            # same recovery. `_recover_missing_parent_directory` itself
+            # no-ops if this server doesn't actually have a
+            # `create_directory` tool.
+            # A small model asked to scaffold something reliably tries
+            # write_file before create_directory - it has no innate sense
+            # that one auto-creates parent directories and the other
+            # doesn't, and once this fails a couple of small local models
+            # have been observed giving up on tools entirely and just
+            # fabricating a "done!" answer instead of retrying correctly.
+            # Since the fix is mechanical and unambiguous (create the
+            # missing parent, then repeat the exact same write), do it here
+            # rather than spend the model's limited, unreliable iteration
+            # budget on something it doesn't need to reason about at all.
+            recovered = await self._recover_missing_parent_directory(
+                connection, gateway_tool, arguments
+            )
+            if recovered is not None:
+                result, result_text = recovered
+
         if result.is_error:
             logger.warning(
                 "Tool call returned an error: '%s' in %.1fms",
@@ -438,12 +537,77 @@ class MCPGateway:
                 "Tool call ok: '%s' in %.1fms", gateway_tool.qualified_name, elapsed_ms
             )
 
-        return ToolResult(
-            qualified_name=gateway_tool.qualified_name,
-            text=result_to_text(result),
-            is_error=bool(result.is_error),
-            structured=result.structured_content,
+        return _with_advisory_reminder(
+            ToolResult(
+                qualified_name=gateway_tool.qualified_name,
+                text=result_text,
+                is_error=bool(result.is_error),
+                structured=result.structured_content,
+            )
         )
+
+    async def _recover_missing_parent_directory(
+        self,
+        connection: "_Connection",
+        gateway_tool: GatewayTool,
+        arguments: Dict[str, Any],
+    ) -> Optional[tuple]:
+        """One-shot self-heal for `filesystem.write_file` failing with
+        ENOENT because its parent directory doesn't exist yet.
+
+        Creates the parent with `create_directory` (which, unlike
+        `write_file`, does create intermediate directories) and repeats the
+        exact same write once. Returns `(result, text)` if the retry ran at
+        all - whether or not it ultimately succeeded, so a real remaining
+        failure (e.g. a permissions problem behind the missing directory)
+        still surfaces normally - or `None` if recovery couldn't even be
+        attempted (no `create_directory` tool on this server, or the parent
+        path couldn't be worked out), leaving the original error untouched.
+        """
+        from pathlib import PurePosixPath
+
+        path = str(arguments.get("path", ""))
+        parent = str(PurePosixPath(path).parent)
+        if not parent or parent == path:
+            return None
+
+        create_dir_tool = self.get(f"{gateway_tool.server}.create_directory")
+        if create_dir_tool is None:
+            return None
+
+        try:
+            mkdir_result = await asyncio.wait_for(
+                connection.client.call_tool(create_dir_tool.name, {"path": parent}),
+                timeout=connection.config.timeout,
+            )
+        except Exception:  # noqa: BLE001 - create_directory itself failed to even run
+            logger.debug(
+                "Could not auto-create missing parent '%s' for a failed write_file call.",
+                parent,
+            )
+            return None
+
+        if mkdir_result.is_error:
+            return None
+
+        logger.info(
+            "Auto-created missing parent directory '%s' after a failed write_file call; retrying the write.",
+            parent,
+        )
+        try:
+            retried = await asyncio.wait_for(
+                connection.client.call_tool(gateway_tool.name, arguments),
+                timeout=connection.config.timeout,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "Retry of '%s' after auto-mkdir failed", gateway_tool.qualified_name
+            )
+            return (
+                CallToolResult(content=[], structured_content=None, is_error=True),
+                f"Tool '{gateway_tool.qualified_name}' failed on retry after auto-creating '{parent}': {exc}",
+            )
+        return retried, result_to_text(retried)
 
     def _connection_for(self, gateway_tool: GatewayTool) -> Optional[_Connection]:
         """Find the connection whose namespace owns this tool."""
