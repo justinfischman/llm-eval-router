@@ -163,8 +163,10 @@ Every command and group below supports `--help`.
 | `serve [--host] [--port]` | Start the local OpenAI-compatible proxy (blocking). |
 | `run "<prompt>" [--model NAME]` | Route + evaluate a single prompt, print the answer, exit. |
 | `models add` | Interactively add or update a model backend. |
+| `models configure NAME [options]` | Non-interactively update any runtime model field: provider, API pointers, tool support, purpose, rate limit, escalation tier, or litellm params. |
 | `models list` | Table of configured models (API keys masked). |
 | `models remove NAME` | Remove a model. |
+| `models set-caps NAME [--supports-tools/--no-supports-tools] [--purpose ...]` | Shortcut for model tool-calling support and purpose. |
 | `routes add` | Interactively add or update a route. |
 | `routes list` | Table of configured routes. |
 | `routes remove NAME` | Remove a route. |
@@ -173,6 +175,17 @@ Every command and group below supports `--help`.
 | `fallbacks list` | Table of configured fallback chains. |
 | `config show` | Print the config file path and contents. |
 | `config set-default MODEL` | Set the default model (used by `manual` strategy, and as a last resort). |
+| `config encoder [ENCODER_ID]` | Get or set the HuggingFace encoder used by `intent` routing. |
+| `config server [options]` | Show or update `serve` host, port, rate limit, log level, and log file. |
+| `mcp configure [options]` | Show or update gateway-wide MCP settings: enabled, `/mcp` exposure, connect timeout, tool-result size. |
+| `mcp import --source PATH` | Import upstream MCP servers from an existing MCP config file. |
+| `mcp add NAME [options]` | Add or replace one upstream MCP server. |
+| `mcp enable [NAME]` / `mcp disable [NAME]` | Enable or disable the gateway, or one upstream server. |
+| `mcp list` / `mcp test` / `mcp tools` / `mcp call` | Inspect, test, list, or directly call configured MCP tools. |
+| `tools policy MODEL [--allow ...] [--deny ...]` | Configure which MCP tools a model may call and how many tool rounds it gets. |
+| `tools show [MODEL]` | Show configured tool policies or one model's effective policy. |
+| `orchestrator show` | Show the built-in recursive orchestrator tool settings. |
+| `orchestrator configure [options]` | Configure the app-provided `orchestrator.orchestrate` MCP tool. |
 
 ## Configuration file
 
@@ -187,6 +200,9 @@ encoder: sentence-transformers/all-MiniLM-L6-v2
 server:
   host: 127.0.0.1
   port: 4000
+  default_rate_limit_per_minute: 20
+  log_level: INFO
+  log_file: null
 models:
   - name: gpt4o-mini
     provider: openai
@@ -194,6 +210,11 @@ models:
     api_key: env:OPENAI_API_KEY
     api_base: null
     tier: cheap
+    supports_tools: true
+    purpose: null
+    escalation_tier: null
+    extra_params: {}
+    rate_limit_per_minute: null
   - name: claude-sonnet
     provider: anthropic
     api_key: env:ANTHROPIC_API_KEY
@@ -206,7 +227,43 @@ fallbacks:
   - model: gpt4o-mini
     fallback_models: [claude-sonnet]
     trigger_on_status: [429, 500, 503]
+mcp:
+  enabled: false
+  expose_endpoint: true
+  connect_timeout: 20.0
+  max_tool_result_chars: 16000
+  servers: []
+  tool_policies: []
+orchestrator:
+  enabled: false
+  model: null
+  max_depth: 4
+  status_field: status
+  retry_before_escalate: {}
+  memory_server: memory
+  memory:
+    entity_type_task: task_node
+    entity_type_file: file
+    relation_parent_child: parent_of
+    relation_modifies: modifies
+    relation_invalidates: invalidates
+  lock:
+    backend: file
+    path: ~/.llm-eval-router/orchestrator/locks
+    scope: per_root_task
+    timeout_seconds: 5.0
+    stale_after_seconds: 300.0
 ```
+
+The CLI has a command for every runtime configuration field above. Use
+`llm-eval-router <group> <command> --help` for the accepted values and
+argument shapes. Enum-style fields are surfaced directly in help:
+providers are `openai`, `anthropic`, `ollama`, `openrouter`, `azure`,
+`gemini`, `vertex_ai`, `huggingface`, `cohere`, `mistral`; routing
+strategies are `intent`, `keyword`, `manual`; model tiers are `cheap`,
+`fast`, `standard`, `premium`, `local`, `free`; model purposes are
+`general`, `tool_exec`, `summarize`, `memory`; MCP transports are `stdio`,
+`http`, `sse`; orchestrator lock scopes are `per_root_task` and `global`.
 
 ## Routing strategies, in more depth
 
@@ -341,11 +398,13 @@ src/llm_eval_router/
   logging_config.py   # console + rotating-file logging setup
   request_context.py  # per-request/per-tool-call correlation id
   server.py           # FastAPI app: /v1/chat/completions, /v1/models, /health
-  main.py             # typer CLI: init, serve, run, models/routes/fallbacks/config
+  main.py             # typer CLI: init, serve, run, config/model/MCP/orchestrator commands
   mcp_gateway/         # MCP client aggregation, tool-call loop, policy
+  orchestrator/        # app-provided MCP tool: plan, dispatch, validate, recurse
 tests/
   test_router.py         # unit tests for the keyword/manual routing logic
   test_logging_config.py # logging setup + request-id correlation
+  test_cli_config.py     # non-interactive CLI configuration coverage
 ```
 
 ## License

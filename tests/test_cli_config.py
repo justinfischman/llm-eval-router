@@ -1,0 +1,217 @@
+"""CLI coverage for non-interactive configuration commands."""
+import logging
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+import llm_eval_router.config as config_module
+import llm_eval_router.main as main_module
+from llm_eval_router.config import (
+    Config,
+    MCPConfig,
+    MCPServerConfig,
+    MCPTransport,
+    ModelConfig,
+    Provider,
+    load_config,
+    save_config,
+)
+
+
+runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _clean_logging_handlers() -> Iterator[None]:
+    yield
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        handler.close()
+
+
+def _use_temp_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    config_file = tmp_path / "config.yaml"
+    monkeypatch.setattr(config_module, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config_module, "CONFIG_FILE", config_file)
+    monkeypatch.setattr(main_module, "CONFIG_FILE", config_file)
+    return config_file
+
+
+def test_config_server_and_encoder_commands_update_yaml(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _use_temp_config(monkeypatch, tmp_path)
+    save_config(Config())
+
+    server_result = runner.invoke(
+        main_module.app,
+        [
+            "config",
+            "server",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "4010",
+            "--default-rate-limit-per-minute",
+            "60",
+            "--log-level",
+            "debug",
+            "--log-file",
+            str(tmp_path / "router.log"),
+        ],
+    )
+    assert server_result.exit_code == 0, server_result.output
+
+    encoder_result = runner.invoke(
+        main_module.app,
+        ["config", "encoder", "sentence-transformers/test-encoder"],
+    )
+    assert encoder_result.exit_code == 0, encoder_result.output
+
+    cfg = load_config()
+    assert cfg.server.host == "0.0.0.0"
+    assert cfg.server.port == 4010
+    assert cfg.server.default_rate_limit_per_minute == 60
+    assert cfg.server.log_level == "DEBUG"
+    assert cfg.server.log_file == str(tmp_path / "router.log")
+    assert cfg.encoder == "sentence-transformers/test-encoder"
+
+
+def test_models_configure_updates_every_runtime_model_field(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _use_temp_config(monkeypatch, tmp_path)
+    save_config(Config(models=[ModelConfig(name="coder", provider=Provider.OPENAI)]))
+
+    result = runner.invoke(
+        main_module.app,
+        [
+            "models",
+            "configure",
+            "coder",
+            "--provider",
+            "ollama",
+            "--litellm-model",
+            "ollama_chat/coder:latest",
+            "--api-base",
+            "http://localhost:11434",
+            "--tier",
+            "local",
+            "--no-supports-tools",
+            "--purpose",
+            "summarize",
+            "--escalation-tier",
+            "14b",
+            "--extra-params",
+            '{"temperature": 0.2}',
+            "--rate-limit-per-minute",
+            "12",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+
+    model = load_config().get_model("coder")
+    assert model is not None
+    assert model.provider is Provider.OLLAMA
+    assert model.litellm_model == "ollama_chat/coder:latest"
+    assert model.api_base == "http://localhost:11434"
+    assert model.tier.value == "local"
+    assert model.supports_tools is False
+    assert model.purpose is not None
+    assert model.purpose.value == "summarize"
+    assert model.escalation_tier == "14b"
+    assert model.extra_params == {"temperature": 0.2}
+    assert model.rate_limit_per_minute == 12
+
+
+def test_mcp_and_orchestrator_commands_update_gateway_and_tool_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _use_temp_config(monkeypatch, tmp_path)
+    save_config(
+        Config(
+            models=[ModelConfig(name="planner", provider=Provider.OPENAI)],
+            mcp=MCPConfig(
+                servers=[
+                    MCPServerConfig(
+                        name="memory",
+                        transport=MCPTransport.STDIO,
+                        command="echo",
+                    )
+                ]
+            ),
+        )
+    )
+
+    mcp_result = runner.invoke(
+        main_module.app,
+        [
+            "mcp",
+            "configure",
+            "--enabled",
+            "--hide-endpoint",
+            "--connect-timeout",
+            "3.5",
+            "--max-tool-result-chars",
+            "2048",
+        ],
+    )
+    assert mcp_result.exit_code == 0, mcp_result.output
+
+    orchestrator_result = runner.invoke(
+        main_module.app,
+        [
+            "orchestrator",
+            "configure",
+            "--enabled",
+            "--model",
+            "planner",
+            "--max-depth",
+            "6",
+            "--status-field",
+            "step_status",
+            "--retry-before-escalate",
+            "14b=2",
+            "--memory-server",
+            "memory",
+            "--entity-type-task",
+            "work_item",
+            "--lock-scope",
+            "global",
+            "--lock-timeout-seconds",
+            "2.5",
+            "--lock-stale-after-seconds",
+            "120",
+        ],
+    )
+    assert orchestrator_result.exit_code == 0, orchestrator_result.output
+
+    cfg = load_config()
+    assert cfg.mcp.enabled is True
+    assert cfg.mcp.expose_endpoint is False
+    assert cfg.mcp.connect_timeout == 3.5
+    assert cfg.mcp.max_tool_result_chars == 2048
+    assert cfg.orchestrator.enabled is True
+    assert cfg.orchestrator.model == "planner"
+    assert cfg.orchestrator.max_depth == 6
+    assert cfg.orchestrator.status_field == "step_status"
+    assert cfg.orchestrator.retry_before_escalate == {"14b": 2}
+    assert cfg.orchestrator.memory_server == "memory"
+    assert cfg.orchestrator.memory.entity_type_task == "work_item"
+    assert cfg.orchestrator.lock.scope == "global"
+    assert cfg.orchestrator.lock.timeout_seconds == 2.5
+    assert cfg.orchestrator.lock.stale_after_seconds == 120
+
+
+def test_help_lists_new_configuration_groups(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _use_temp_config(monkeypatch, tmp_path)
+
+    result = runner.invoke(main_module.app, ["--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "orchestrator" in result.output
+    assert "config" in result.output
+    assert "mcp" in result.output
