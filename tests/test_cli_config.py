@@ -215,3 +215,103 @@ def test_help_lists_new_configuration_groups(monkeypatch: pytest.MonkeyPatch, tm
     assert "orchestrator" in result.output
     assert "config" in result.output
     assert "mcp" in result.output
+
+
+def test_smart_routing_and_cache_commands_update_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _use_temp_config(monkeypatch, tmp_path)
+    save_config(Config())
+
+    smart_result = runner.invoke(
+        main_module.app,
+        [
+            "config",
+            "smart-routing",
+            "--disabled",
+            "--state-file",
+            str(tmp_path / "state.json"),
+            "--failure-cooldown-seconds",
+            "5",
+            "--free-bonus",
+            "0.7",
+        ],
+    )
+    assert smart_result.exit_code == 0, smart_result.output
+
+    cache_result = runner.invoke(
+        main_module.app,
+        [
+            "config",
+            "cache",
+            "--enabled",
+            "--path",
+            str(tmp_path / "cache.sqlite3"),
+            "--ttl-seconds",
+            "9",
+        ],
+    )
+    assert cache_result.exit_code == 0, cache_result.output
+
+    context_result = runner.invoke(
+        main_module.app,
+        [
+            "config",
+            "context",
+            "--max-prompt-tokens",
+            "1000",
+            "--overflow-strategy",
+            "reject",
+            "--drop-system",
+            "--preserve-recent-messages",
+            "3",
+        ],
+    )
+    assert context_result.exit_code == 0, context_result.output
+
+    cfg = load_config()
+    assert cfg.smart_routing.enabled is False
+    assert cfg.smart_routing.state_file == str(tmp_path / "state.json")
+    assert cfg.smart_routing.failure_cooldown_seconds == 5
+    assert cfg.smart_routing.free_bonus == 0.7
+    assert cfg.cache.enabled is True
+    assert cfg.cache.path == str(tmp_path / "cache.sqlite3")
+    assert cfg.cache.ttl_seconds == 9
+    assert cfg.context.max_prompt_tokens == 1000
+    assert cfg.context.overflow_strategy == "reject"
+    assert cfg.context.preserve_system is False
+    assert cfg.context.preserve_recent_messages == 3
+
+
+def test_models_configure_updates_scoring_metadata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _use_temp_config(monkeypatch, tmp_path)
+    save_config(Config(models=[ModelConfig(name="coder", provider=Provider.OPENAI)]))
+
+    result = runner.invoke(
+        main_module.app,
+        [
+            "models",
+            "configure",
+            "coder",
+            "--disabled",
+            "--priority",
+            "2.5",
+            "--cost-weight",
+            "1.5",
+            "--context-window",
+            "8192",
+            "--tags",
+            "code,fast",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    model = load_config().get_model("coder")
+    assert model is not None
+    assert model.enabled is False
+    assert model.priority == 2.5
+    assert model.cost_weight == 1.5
+    assert model.context_window == 8192
+    assert model.tags == ["code", "fast"]

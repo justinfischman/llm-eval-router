@@ -24,6 +24,7 @@ from llm_eval_router.config import (
     MCPServerConfig,
     MCPTransport,
     ModelConfig,
+    ToolPolicyConfig,
 )
 from llm_eval_router.server import _accumulate_tool_call_deltas, create_app
 
@@ -494,6 +495,41 @@ def test_streaming_returns_caller_tool_calls_for_the_client_to_run(monkeypatch):
     assert "[DONE]" in response.text
     # Nothing for the router to execute, so the model is only asked once.
     assert len(stream.calls) == 1
+
+
+def test_streaming_iteration_cap_forces_final_answer(monkeypatch):
+    stream = _ScriptedStream(
+        [
+            _stream_chunk(
+                tool_call_deltas=[_tool_call_delta(0, "call_1", "probe__add", '{"a": 1, "b": 1}')],
+                finish_reason="tool_calls",
+            )
+        ],
+        [
+            _stream_chunk(
+                tool_call_deltas=[_tool_call_delta(0, "call_2", "probe__add", '{"a": 2, "b": 2}')],
+                finish_reason="tool_calls",
+            )
+        ],
+        [_stream_chunk(content="Final from gathered evidence.", finish_reason="stop")],
+    )
+    monkeypatch.setattr(llm_client, "stream", stream)
+
+    cfg = _config(_mcp_config(tool_policies=[]))
+    cfg.mcp.tool_policies = [
+        ToolPolicyConfig(model="m", allow=["probe.*"], deny=[], max_iterations=2)
+    ]
+    with TestClient(create_app(cfg)) as client:
+        response = _completion(client, stream=True)
+
+    assert response.status_code == 200
+    assert "Final from gathered evidence." in response.text
+    assert "[DONE]" in response.text
+    assert len(stream.calls) == 3
+    assert "tools" in stream.calls[0]["kwargs"]
+    assert "tools" in stream.calls[1]["kwargs"]
+    assert "tools" not in stream.calls[2]["kwargs"]
+    assert "Do not call more tools" in stream.calls[2]["messages"][-1]["content"]
 
 
 # -- MCP enabled: the outbound /mcp endpoint ------------------------------

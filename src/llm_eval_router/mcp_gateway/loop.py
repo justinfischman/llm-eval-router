@@ -10,7 +10,8 @@ Flow per round:
 2. If the reply has no ``tool_calls``, we're done.
 3. Otherwise execute every requested call **concurrently**, append one
    ``role: "tool"`` message per call, and go round again.
-4. Stop at ``policy.max_iterations`` and return the last reply.
+4. At ``policy.max_iterations``, stop offering tools and ask the model to
+   answer from the results already gathered.
 
 Oversized results are compressed by the model whose ``purpose`` is
 ``summarize`` (falling back to truncation) so one large file read can't blow
@@ -36,6 +37,13 @@ _SUMMARIZE_SYSTEM = (
     "You compress tool output. Preserve every concrete fact, identifier, "
     "path, number and error message that a developer would need. Drop "
     "repetition and formatting noise. Output only the compressed content."
+)
+
+_FINALIZE_AFTER_TOOL_CAP = (
+    "The tool-call iteration limit has been reached. Do not call more tools. "
+    "Answer the user's request now using only the conversation and tool "
+    "results already available. If the gathered evidence is insufficient, "
+    "say exactly what is missing."
 )
 
 
@@ -260,11 +268,21 @@ class ToolLoop:
                     record.summarized,
                 )
 
-        # Iteration cap reached: return the last response as-is.
+        # Iteration cap reached: stop offering tools and force one final
+        # synthesis turn. Returning the last response as-is usually means
+        # returning only another hidden tool_call, which leaves clients with
+        # an empty answer.
         logger.warning(
             "Tool loop for '%s' hit its %d-iteration cap.",
             model_name,
             policy.max_iterations,
+        )
+        working.append({"role": "user", "content": _FINALIZE_AFTER_TOOL_CAP})
+        response, served_by = await llm_client.complete(
+            working,
+            model_name,
+            self._config,
+            **completion_kwargs,
         )
         return ToolLoopOutcome(
             response=response,

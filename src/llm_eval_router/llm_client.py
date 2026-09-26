@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any, AsyncIterator, List, Optional, Tuple
 
 import litellm
 from litellm.exceptions import RateLimitError
 
 from llm_eval_router.config import Config, FallbackConfig, ModelConfig
+from llm_eval_router.model_state import ModelStateStore
 from llm_eval_router.security import resolve_api_key
 
 logger = logging.getLogger(__name__)
@@ -103,16 +105,34 @@ async def complete(
     fallback = config.get_fallback(model_name)
     chain = _candidate_chain(model_name, config)
     last_error: Optional[Exception] = None
+    state = ModelStateStore(config)
 
     for candidate_name in chain:
         model = config.get_model(candidate_name)
         if model is None:
             continue
+        if not model.enabled:
+            logger.info("Skipping disabled model '%s'.", candidate_name)
+            continue
+        if config.smart_routing.enabled and not state.available(candidate_name):
+            logger.info("Skipping '%s' because it is cooling down.", candidate_name)
+            continue
         try:
+            started = time.monotonic()
             response = await _call_one(model, prompt_messages, **extra_kwargs)
+            usage = getattr(response, "usage", None)
+            state.record_success(
+                candidate_name,
+                (time.monotonic() - started) * 1000,
+                getattr(usage, "total_tokens", 0) or 0,
+                getattr(usage, "prompt_tokens", 0) or 0,
+                getattr(usage, "completion_tokens", 0) or 0,
+            )
             return response, candidate_name
         except Exception as exc:  # noqa: BLE001 - inspected via _should_fallback below
             last_error = exc
+            if config.smart_routing.enabled:
+                state.record_failure(candidate_name, exc)
             if not _should_fallback(exc, fallback):
                 raise
             next_candidate = chain[chain.index(candidate_name) + 1] if candidate_name != chain[-1] else None
@@ -160,12 +180,20 @@ async def stream(
     fallback = config.get_fallback(model_name)
     chain = _candidate_chain(model_name, config)
     last_error: Optional[Exception] = None
+    state = ModelStateStore(config)
 
     for candidate_name in chain:
         model = config.get_model(candidate_name)
         if model is None:
             continue
+        if not model.enabled:
+            logger.info("Skipping disabled model '%s'.", candidate_name)
+            continue
+        if config.smart_routing.enabled and not state.available(candidate_name):
+            logger.info("Skipping '%s' because it is cooling down.", candidate_name)
+            continue
         try:
+            started = time.monotonic()
             merged = {**model.extra_params, **extra_kwargs}
             response = await litellm.acompletion(
                 model=model.litellm_id(),
@@ -182,6 +210,8 @@ async def stream(
             continue
         except Exception as exc:  # noqa: BLE001
             last_error = exc
+            if config.smart_routing.enabled:
+                state.record_failure(candidate_name, exc)
             if not _should_fallback(exc, fallback):
                 raise
             next_candidate = chain[chain.index(candidate_name) + 1] if candidate_name != chain[-1] else None
@@ -193,6 +223,7 @@ async def stream(
                     next_candidate,
                 )
             continue
+        state.record_success(candidate_name, (time.monotonic() - started) * 1000, 0)
         return _prepend(first_chunk, response), candidate_name
 
     raise NoModelsAvailableError(

@@ -10,6 +10,9 @@ Three strategies are supported out of the box:
   utterance list. No embedding model to load, near-instant, and fully
   deterministic — good when you just want "if the prompt mentions 'sql',
   use model X".
+- ``scored``  — choose the highest-scoring available configured model using
+  generic runtime state (successes/failures/cooldowns/latency) plus config
+  metadata.
 - ``manual``  — routing is disabled entirely; every prompt goes to
   ``config.default_model``. The default while you're still setting things
   up, or if you don't want dynamic routing at all.
@@ -24,6 +27,7 @@ from functools import lru_cache
 from typing import Optional, Tuple
 
 from llm_eval_router.config import Config, RoutingStrategy
+from llm_eval_router.model_state import ModelStateStore
 
 logger = logging.getLogger(__name__)
 
@@ -41,20 +45,22 @@ def select_model(prompt: str, config: Config) -> str:
     route_name: Optional[str] = None
 
     if strategy == RoutingStrategy.MANUAL:
-        model_name = config.default_model
+        model_name = _usable_or_best(config.default_model, config)
     elif strategy == RoutingStrategy.KEYWORD:
         route_name, matched_model = _keyword_route(prompt, config)
-        model_name = matched_model or config.default_model
+        model_name = _usable_or_best(matched_model or config.default_model, config)
     elif strategy == RoutingStrategy.INTENT:
         route_name, matched_model = _intent_route(prompt, config)
-        model_name = matched_model or config.default_model
+        model_name = _usable_or_best(matched_model or config.default_model, config)
+    elif strategy == RoutingStrategy.SCORED:
+        model_name = _best_model(config)
     else:  # pragma: no cover - guarded by the enum
         raise ValueError(f"Unknown routing strategy: {strategy}")
 
     if not model_name:
         raise RuntimeError(
-            "No route matched and no default_model is configured. "
-            "Run `llm-eval-router routes add` or `llm-eval-router config set-default <model>`."
+            "No route matched and no available model is configured. "
+            "Run `llm-eval-router models add` or configure default_model/routes."
         )
 
     if strategy != RoutingStrategy.MANUAL:
@@ -68,6 +74,29 @@ def select_model(prompt: str, config: Config) -> str:
             )
 
     return model_name
+
+
+def _usable_or_best(candidate: Optional[str], config: Config) -> Optional[str]:
+    if not config.smart_routing.enabled:
+        return candidate
+    if candidate is not None and candidate != "auto":
+        model = config.get_model(candidate)
+        if model is not None and model.enabled and ModelStateStore(config).available(candidate):
+            return candidate
+    return _best_model(config)
+
+
+def _best_model(config: Config) -> Optional[str]:
+    models = [model for model in config.models if model.enabled]
+    if not models:
+        return config.default_model
+    store = ModelStateStore(config)
+    ranked = sorted(models, key=store.score, reverse=True)
+    if ranked and store.score(ranked[0]) != float("-inf"):
+        return ranked[0].name
+    if config.default_model and config.default_model != "auto":
+        return config.default_model
+    return config.models[0].name
 
 
 def _keyword_route(prompt: str, config: Config) -> Tuple[Optional[str], Optional[str]]:

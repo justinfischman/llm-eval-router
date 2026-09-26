@@ -3,8 +3,9 @@
 A small, local CLI + proxy server that sits in front of any number of LLM
 backends (OpenAI, Anthropic, Ollama, Azure, anything [litellm](https://github.com/BerriAI/litellm)
 supports), picks which one should answer a given prompt using configurable
-semantic routing, and automatically falls back to another model if the
-chosen one is rate-limited or erroring.
+semantic or scored routing, tracks runtime health/cooldowns generically, and
+automatically falls back to another model if the chosen one is rate-limited
+or erroring.
 
 ```
                  ┌─────────────────────┐
@@ -51,6 +52,18 @@ Here is the recommended order of operations to get started:
   - `keyword` — plain substring matching. Instant, deterministic, no model
     download required.
   - `manual` — routing off; every prompt goes to one `default_model`.
+  - `scored` — generic `auto` routing across enabled configured models using
+    runtime success/failure/cooldown/latency state plus config weights.
+- **Reserved `auto` model** — OpenAI-compatible clients can select `auto` to
+  let the router choose the best eligible configured model. No real model named
+  `auto` is required.
+- **Generic runtime state** — success/failure counts, latency, token totals and
+  provider cooldowns are tracked locally and used to avoid models currently
+  failing or rate-limited.
+- **Safe response cache** — optional SQLite cache for plain non-streaming,
+  non-tool completions. Tool calls and streamed responses are never cached.
+- **Generic context budget** — optional preflight prompt-size guard that can
+  reject or truncate oversized requests before they hit a provider.
 - **Automatic fallback** — configure a chain of backup models per primary
   model, and pick which HTTP status codes (429/500/503 by default) should
   trigger falling back to the next one.
@@ -163,20 +176,25 @@ Every command and group below supports `--help`.
 | `serve [--host] [--port]` | Start the local OpenAI-compatible proxy (blocking). |
 | `run "<prompt>" [--model NAME]` | Route + evaluate a single prompt, print the answer, exit. |
 | `models add` | Interactively add or update a model backend. |
-| `models configure NAME [options]` | Non-interactively update any runtime model field: provider, API pointers, tool support, purpose, rate limit, escalation tier, or litellm params. |
+| `models configure NAME [options]` | Non-interactively update any runtime model field: provider, API pointers, tool support, purpose, rate limit, scoring metadata, tags, or litellm params. |
 | `models list` | Table of configured models (API keys masked). |
 | `models remove NAME` | Remove a model. |
 | `models set-caps NAME [--supports-tools/--no-supports-tools] [--purpose ...]` | Shortcut for model tool-calling support and purpose. |
 | `routes add` | Interactively add or update a route. |
 | `routes list` | Table of configured routes. |
 | `routes remove NAME` | Remove a route. |
-| `routes strategy [intent\|keyword\|manual]` | Get, or set, the global routing strategy. |
+| `routes strategy [intent\|keyword\|manual\|scored]` | Get, or set, the global routing strategy. |
 | `fallbacks set MODEL -f FALLBACK [-f FALLBACK ...] [--trigger-status ...]` | Configure a model's fallback chain. |
 | `fallbacks list` | Table of configured fallback chains. |
 | `config show` | Print the config file path and contents. |
-| `config set-default MODEL` | Set the default model (used by `manual` strategy, and as a last resort). |
+| `config set-default MODEL` | Set the default model, or `auto` for scored automatic selection. |
 | `config encoder [ENCODER_ID]` | Get or set the HuggingFace encoder used by `intent` routing. |
 | `config server [options]` | Show or update `serve` host, port, rate limit, log level, and log file. |
+| `config smart-routing [options]` | Show or update runtime-aware routing weights, cooldowns and state path. |
+| `config cache [options]` | Show or update safe response-cache settings. |
+| `config context [options]` | Show or update prompt-budget guardrails. |
+| `router state` / `router reset-state` | Inspect or reset automatic-routing runtime state. |
+| `cache stats` / `cache clear` | Inspect or clear the response cache. |
 | `mcp configure [options]` | Show or update gateway-wide MCP settings: enabled, `/mcp` exposure, connect timeout, tool-result size. |
 | `mcp import --source PATH` | Import upstream MCP servers from an existing MCP config file. |
 | `mcp add NAME [options]` | Add or replace one upstream MCP server. |
@@ -215,6 +233,11 @@ models:
     escalation_tier: null
     extra_params: {}
     rate_limit_per_minute: null
+    enabled: true
+    priority: 0.0
+    cost_weight: 0.0
+    context_window: null
+    tags: []
   - name: claude-sonnet
     provider: anthropic
     api_key: env:ANTHROPIC_API_KEY
@@ -227,6 +250,25 @@ fallbacks:
   - model: gpt4o-mini
     fallback_models: [claude-sonnet]
     trigger_on_status: [429, 500, 503]
+smart_routing:
+  enabled: true
+  state_file: ~/.llm-eval-router/model-state.json
+  failure_cooldown_seconds: 60
+  retry_after_max_seconds: 3600
+  local_bonus: 0.2
+  free_bonus: 0.15
+  success_weight: 1.0
+  latency_weight: 0.05
+  failure_penalty: 0.4
+cache:
+  enabled: false
+  path: ~/.llm-eval-router/cache.sqlite3
+  ttl_seconds: 3600
+context:
+  max_prompt_tokens: null
+  overflow_strategy: truncate
+  preserve_system: true
+  preserve_recent_messages: 8
 mcp:
   enabled: false
   expose_endpoint: true
@@ -260,7 +302,7 @@ The CLI has a command for every runtime configuration field above. Use
 argument shapes. Enum-style fields are surfaced directly in help:
 providers are `openai`, `anthropic`, `ollama`, `openrouter`, `azure`,
 `gemini`, `vertex_ai`, `huggingface`, `cohere`, `mistral`; routing
-strategies are `intent`, `keyword`, `manual`; model tiers are `cheap`,
+strategies are `intent`, `keyword`, `manual`, `scored`; model tiers are `cheap`,
 `fast`, `standard`, `premium`, `local`, `free`; model purposes are
 `general`, `tool_exec`, `summarize`, `memory`; MCP transports are `stdio`,
 `http`, `sse`; orchestrator lock scopes are `per_root_task` and `global`.
@@ -272,10 +314,33 @@ strategies are `intent`, `keyword`, `manual`; model tiers are `cheap`,
 | `intent` | Embeds the prompt and each route's example utterances, routes to the closest match by cosine similarity | Loads a HuggingFace encoder on first use | Natural-language prompts where exact wording varies |
 | `keyword` | Case-insensitive substring match against each route's literal keyword list | Free, instant | Deterministic rules, no ML dependency needed at runtime |
 | `manual` | No matching at all — every prompt goes to `default_model` | Free | Getting started, or when you simply don't want dynamic routing |
+| `scored` | Ranks all enabled configured models using runtime state and config metadata | Free | Generic `auto` routing without hand-maintaining routes |
 
-In all three cases, if nothing matches (or the strategy is `manual`), the
-request goes to `default_model`. If neither a route matches nor a default is
-set, the CLI/server returns a clear error telling you what to configure.
+If a client sends model `auto`, or `default_model` is `auto`, the router uses
+scored selection. `keyword` and `intent` route matches still win when their
+target model is enabled and not cooling down; otherwise the router falls back
+to the best available scored model. Runtime state is stored in
+`smart_routing.state_file` and can be inspected/reset with `router state` and
+`router reset-state`.
+
+Scoring is deliberately generic: the router never hardcodes particular model
+names or tool stacks. It combines configured model metadata (`enabled`,
+`priority`, `cost_weight`, `tier`, provider-locality) with observed health
+(success rate, failures, latency, cooldowns). Projects that use
+`llm-eval-router` should express their preferences in config rather than in
+router code.
+
+## Context budget and cache
+
+`context.max_prompt_tokens` is disabled by default. When set, the router
+estimates prompt size before provider calls. `overflow_strategy: reject`
+returns a 400 for oversized prompts; `truncate` keeps system messages and the
+most recent configured number of messages.
+
+The response cache is disabled by default and only applies to safe plain
+requests: non-streaming, successful completions with no caller tools and no
+server-side MCP tool loop. This avoids replaying filesystem, shell, git, or
+other tool side effects from cache.
 
 ## Fallback behavior
 

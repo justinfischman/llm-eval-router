@@ -269,17 +269,20 @@ def test_denied_tool_is_refused_even_if_the_model_asks_for_it(monkeypatch):
 
 # -- iteration cap --------------------------------------------------------
 def test_iteration_cap_stops_a_runaway_loop(monkeypatch):
-    """A model that calls a tool forever must be cut off, not loop endlessly."""
+    """A runaway tool loop must end with a final no-tools synthesis turn."""
     always_calls = [
         _reply(tool_calls=[_tool_call("probe__add", '{"a": 1, "b": 1}', f"c{i}")])
-        for i in range(10)
+        for i in range(3)
     ]
-    model = _ScriptedModel(*always_calls)
+    model = _ScriptedModel(*always_calls, _reply("final answer"))
     outcome = _loop_test(monkeypatch, model, policy=_policy(max_iterations=3))
 
     assert outcome.hit_iteration_cap is True
     assert outcome.iterations == 3
-    assert len(model.calls) == 3
+    assert outcome.response.choices[0].message.content == "final answer"
+    assert len(model.calls) == 4
+    assert "Do not call more tools" in model.calls[-1]["messages"][-1]["content"]
+    assert "tools" not in model.calls[-1]["kwargs"]
 
 
 # -- caller-supplied tools ------------------------------------------------

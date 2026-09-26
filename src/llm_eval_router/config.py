@@ -26,6 +26,7 @@ class RoutingStrategy(str, Enum):
     INTENT = "intent"    # semantic similarity via `semantic-router` + embeddings
     KEYWORD = "keyword"  # fast substring/keyword match, no embeddings required
     MANUAL = "manual"    # routing disabled, always use `default_model`
+    SCORED = "scored"    # choose the best eligible model from config + runtime state
 
 
 class Provider(str, Enum):
@@ -149,6 +150,11 @@ class ModelConfig(BaseModel):
             "default in ServerConfig.default_rate_limit_per_minute still applies)."
         ),
     )
+    enabled: bool = Field(default=True, description="Disabled models are skipped by automatic routing.")
+    priority: float = Field(default=0.0, description="Config-driven score bonus for automatic routing.")
+    cost_weight: float = Field(default=0.0, description="Config-driven score adjustment; lower-cost models can use higher values.")
+    context_window: Optional[int] = Field(default=None, ge=1, description="Optional context window metadata for routers/evaluators.")
+    tags: List[str] = Field(default_factory=list, description="Free-form model labels for external configs/evaluators.")
 
     def litellm_id(self) -> str:
         """The string passed to litellm.completion(model=...).
@@ -416,6 +422,38 @@ class ServerConfig(BaseModel):
     )
 
 
+class SmartRoutingConfig(BaseModel):
+    """Generic runtime scoring and cooldown settings for automatic routing."""
+
+    enabled: bool = Field(default=True)
+    state_file: str = Field(default="~/.llm-eval-router/model-state.json")
+    failure_cooldown_seconds: int = Field(default=60, ge=1)
+    retry_after_max_seconds: int = Field(default=3600, ge=1)
+    local_bonus: float = Field(default=0.2)
+    free_bonus: float = Field(default=0.15)
+    success_weight: float = Field(default=1.0)
+    latency_weight: float = Field(default=0.05)
+    failure_penalty: float = Field(default=0.4)
+    disabled_model_score: float = Field(default=-1_000_000_000.0)
+
+
+class CacheConfig(BaseModel):
+    """Safe, provider-agnostic response cache for deterministic plain calls."""
+
+    enabled: bool = Field(default=False)
+    path: str = Field(default="~/.llm-eval-router/cache.sqlite3")
+    ttl_seconds: int = Field(default=3600, ge=1)
+
+
+class ContextConfig(BaseModel):
+    """Generic prompt-budget guardrails before provider calls."""
+
+    max_prompt_tokens: Optional[int] = Field(default=None, ge=1)
+    overflow_strategy: Literal["reject", "truncate"] = Field(default="truncate")
+    preserve_system: bool = Field(default=True)
+    preserve_recent_messages: int = Field(default=8, ge=1)
+
+
 class Config(BaseModel):
     version: str = "1.0"
     models: List[ModelConfig] = Field(default_factory=list)
@@ -431,6 +469,9 @@ class Config(BaseModel):
         description="HuggingFace encoder model used by the 'intent' routing strategy. Must be a full HF Hub repo id (namespace/model).",
     )
     server: ServerConfig = Field(default_factory=ServerConfig)
+    smart_routing: SmartRoutingConfig = Field(default_factory=SmartRoutingConfig)
+    cache: CacheConfig = Field(default_factory=CacheConfig)
+    context: ContextConfig = Field(default_factory=ContextConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     orchestrator: OrchestratorConfig = Field(default_factory=OrchestratorConfig)
 
@@ -457,16 +498,30 @@ class Config(BaseModel):
         """
         names = {m.name for m in self.models}
 
-        if self.default_model is not None and self.default_model not in names:
+        if (
+            self.default_model is not None
+            and self.default_model != "auto"
+            and self.default_model not in names
+        ):
             raise ValueError(
                 f"default_model '{self.default_model}' does not match any configured model name."
             )
+
+        enabled_names = {m.name for m in self.models if m.enabled}
+        if (
+            self.default_model is not None
+            and self.default_model != "auto"
+            and self.default_model not in enabled_names
+        ):
+            raise ValueError(f"default_model '{self.default_model}' is disabled.")
 
         for route in self.routes:
             if route.model not in names:
                 raise ValueError(
                     f"route '{route.name}' targets unknown model '{route.model}'."
                 )
+            if route.model not in enabled_names:
+                raise ValueError(f"route '{route.name}' targets disabled model '{route.model}'.")
 
         for fb in self.fallbacks:
             if fb.model not in names:
@@ -478,6 +533,17 @@ class Config(BaseModel):
                     raise ValueError(
                         f"fallback chain for '{fb.model}' references unknown model '{fm}'."
                     )
+            if fb.model not in enabled_names:
+                raise ValueError(f"fallback entry references disabled primary model '{fb.model}'.")
+            disabled_fallbacks = [fm for fm in fb.fallback_models if fm not in enabled_names]
+            if disabled_fallbacks:
+                raise ValueError(
+                    f"fallback chain for '{fb.model}' references disabled model(s): "
+                    f"{', '.join(disabled_fallbacks)}."
+                )
+
+        if self.routing_strategy == RoutingStrategy.SCORED and not enabled_names:
+            raise ValueError("routing_strategy 'scored' requires at least one enabled model.")
 
         # MCP: server names must be unique, and policies must target real models.
         server_names = [s.name for s in self.mcp.servers]

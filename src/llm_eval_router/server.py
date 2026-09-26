@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 import litellm
@@ -39,7 +39,10 @@ from litellm.exceptions import APIConnectionError, MidStreamFallbackError
 
 from llm_eval_router import llm_client
 from llm_eval_router.config import Config, ModelConfig, load_config
+from llm_eval_router.context_budget import ContextBudgetExceededError, budget_messages
+from llm_eval_router.model_state import ModelStateStore
 from llm_eval_router.request_context import bind as bind_request_id
+from llm_eval_router.response_cache import ResponseCache, cache_key
 from llm_eval_router.usage_logger import TokenUsageLogger
 from limits import RateLimitItemPerMinute
 from limits.storage import MemoryStorage
@@ -589,6 +592,38 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             "is_error": result.is_error,
         }
 
+    @app.get("/v1/router/state", summary="Inspect automatic-routing runtime state")
+    async def router_state():
+        store = ModelStateStore(app.state.config)
+        return {
+            "object": "router.state",
+            "data": {
+                name: {
+                    "successes": state.successes,
+                    "failures": state.failures,
+                    "total_latency_ms": state.total_latency_ms,
+                    "total_tokens": state.total_tokens,
+                    "cooldown_until": state.cooldown_until,
+                    "last_error": state.last_error,
+                }
+                for name, state in store.all().items()
+            },
+        }
+
+    @app.post("/v1/router/state/reset", summary="Reset automatic-routing runtime state")
+    async def reset_router_state(model: Optional[str] = None):
+        ModelStateStore(app.state.config).reset(model)
+        return {"status": "ok", "model": model}
+
+    @app.get("/v1/cache/stats", summary="Inspect response cache state")
+    async def cache_stats():
+        return ResponseCache(app.state.config).stats()
+
+    @app.post("/v1/cache/clear", summary="Clear response cache")
+    async def cache_clear():
+        removed = ResponseCache(app.state.config).clear()
+        return {"status": "ok", "removed": removed}
+
     # Server-side tool execution. Only engaged when MCP is on, the routed
     # model is actually allowed to use tools, and the request isn't
     # streamed — a streamed response can't be paused mid-flight to run a
@@ -616,6 +651,16 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         # exclude_none so a message that never used tool_calls/tool_call_id/name
         # doesn't send those keys as explicit nulls to the underlying provider.
         messages = [m.model_dump(exclude_none=True) for m in req.messages]
+        try:
+            budgeted = budget_messages(messages, cfg)
+        except ContextBudgetExceededError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        messages = budgeted.messages
+        if budgeted.truncated:
+            logger.info(
+                "Context budget truncated request to an estimated %d token(s).",
+                budgeted.estimated_tokens,
+            )
         extra_kwargs = _extra_completion_kwargs(req)
 
         try:
@@ -634,6 +679,21 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         )
 
         _enforce_model_rate_limit(app, request, cfg.get_model(model_name), model_name)
+
+        cache = ResponseCache(cfg)
+        use_cache = bool(
+            cfg.cache.enabled
+            and not req.stream
+            and gateway is None
+            and not req.tools
+            and "tools" not in extra_kwargs
+        )
+        response_cache_key = cache_key(messages, model_name, extra_kwargs) if use_cache else None
+        if response_cache_key is not None:
+            cached = cache.get(response_cache_key)
+            if cached is not None:
+                logger.info("Cache hit for model '%s'.", model_name)
+                return JSONResponse(cached)
 
         # Server-side tool execution. Engaged whenever MCP is on and the
         # routed model is actually allowed to use tools - streamed or not.
@@ -698,7 +758,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
 
         choice = response.choices[0]
         usage = getattr(response, "usage", None)
-        return ChatCompletionResponse(
+        body = ChatCompletionResponse(
             id=response.id,
             created=int(response.created) if getattr(response, "created", None) else int(time.time()),
             model=req.model or "auto",
@@ -720,6 +780,9 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 total_tokens=getattr(usage, "total_tokens", 0) or 0,
             ),
         )
+        if response_cache_key is not None:
+            cache.set(response_cache_key, body.model_dump())
+        return body
 
     return app
 
@@ -753,6 +816,7 @@ async def _stream_response_with_tools(
     path, just delivered incrementally.
     """
     from llm_eval_router.mcp_gateway.loop import ToolLoop
+    from llm_eval_router.mcp_gateway.loop import _FINALIZE_AFTER_TOOL_CAP
 
     tool_loop = ToolLoop(gateway, cfg)
     mcp_schemas = gateway.openai_schemas(policy)
@@ -929,13 +993,39 @@ async def _stream_response_with_tools(
         else:
             # The for-loop ran out of iterations without ever `break`-ing,
             # i.e. the model was still requesting tool calls on the very
-            # last allowed round - matches ToolLoop.run() hitting its
-            # max_iterations cap.
+            # last allowed round. Stop offering tools and force one final
+            # synthesis stream so the client does not receive an empty
+            # answer after a long invisible tool loop.
             logger.warning(
                 "Streamed tool loop for '%s' hit its %d-iteration cap.",
                 model_name,
                 policy.max_iterations,
             )
+            working.append({"role": "user", "content": _FINALIZE_AFTER_TOOL_CAP})
+            try:
+                chunks, served_by = await llm_client.stream(
+                    working, model_name, cfg, **loop_kwargs
+                )
+                async with contextlib.aclosing(chunks):
+                    async for chunk in chunks:
+                        choice = chunk.choices[0]
+                        delta_obj = choice.delta
+                        content = delta_obj.content or ""
+                        finish_reason = getattr(choice, "finish_reason", None) or finish_reason
+                        if content:
+                            payload = {
+                                "id": chunk_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": served_by,
+                                "choices": [
+                                    {"index": 0, "delta": {"content": content}, "finish_reason": None}
+                                ],
+                            }
+                            yield f"data: {json.dumps(payload)}\n\n"
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Streamed tool loop for '%s' failed final synthesis", model_name)
+                stream_error = str(exc)
             finish_reason = finish_reason or "stop"
 
         final_payload = {

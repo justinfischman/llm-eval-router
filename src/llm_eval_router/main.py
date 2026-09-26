@@ -57,6 +57,8 @@ mcp_app = typer.Typer(
 tools_app = typer.Typer(
     help="Control which MCP tools each model is allowed to call.", no_args_is_help=True
 )
+router_app = typer.Typer(help="Inspect and reset automatic-routing runtime state.", no_args_is_help=True)
+cache_app = typer.Typer(help="Inspect and clear the safe response cache.", no_args_is_help=True)
 
 app.add_typer(models_app, name="models")
 app.add_typer(routes_app, name="routes")
@@ -65,6 +67,8 @@ app.add_typer(config_app, name="config")
 app.add_typer(orchestrator_app, name="orchestrator")
 app.add_typer(mcp_app, name="mcp")
 app.add_typer(tools_app, name="tools")
+app.add_typer(router_app, name="router")
+app.add_typer(cache_app, name="cache")
 
 console = Console()
 
@@ -468,6 +472,13 @@ def models_configure(
     clear_rate_limit: bool = typer.Option(
         False, "--clear-rate-limit", help="Remove this model's per-minute rate limit override."
     ),
+    enabled: Optional[bool] = typer.Option(None, "--enabled/--disabled", help="Whether automatic routing may use this model."),
+    priority: Optional[float] = typer.Option(None, "--priority", help="Config-driven score bonus for automatic routing."),
+    cost_weight: Optional[float] = typer.Option(None, "--cost-weight", help="Config-driven score adjustment for automatic routing."),
+    context_window: Optional[int] = typer.Option(None, "--context-window", min=1, help="Optional model context-window metadata."),
+    clear_context_window: bool = typer.Option(False, "--clear-context-window", help="Remove context-window metadata."),
+    tags: Optional[str] = typer.Option(None, "--tags", help="Comma-separated free-form model tags."),
+    clear_tags: bool = typer.Option(False, "--clear-tags", help="Remove all model tags."),
 ) -> None:
     """Update any runtime setting on an existing model.
 
@@ -500,6 +511,12 @@ def models_configure(
         raise typer.Exit(1)
     if clear_rate_limit and rate_limit_per_minute is not None:
         console.print("[bold red]--rate-limit-per-minute and --clear-rate-limit are mutually exclusive.[/bold red]")
+        raise typer.Exit(1)
+    if clear_context_window and context_window is not None:
+        console.print("[bold red]--context-window and --clear-context-window are mutually exclusive.[/bold red]")
+        raise typer.Exit(1)
+    if clear_tags and tags is not None:
+        console.print("[bold red]--tags and --clear-tags are mutually exclusive.[/bold red]")
         raise typer.Exit(1)
 
     parsed_extra_params = _parse_json_object(extra_params, "--extra-params")
@@ -538,6 +555,20 @@ def models_configure(
         model.rate_limit_per_minute = None
     elif rate_limit_per_minute is not None:
         model.rate_limit_per_minute = rate_limit_per_minute
+    if enabled is not None:
+        model.enabled = enabled
+    if priority is not None:
+        model.priority = priority
+    if cost_weight is not None:
+        model.cost_weight = cost_weight
+    if clear_context_window:
+        model.context_window = None
+    elif context_window is not None:
+        model.context_window = context_window
+    if clear_tags:
+        model.tags = []
+    elif tags is not None:
+        model.tags = [tag.strip() for tag in tags.split(",") if tag.strip()]
 
     _save_config_checked(cfg)
     console.print(f"[bold green]Updated model '{model.name}'.[/bold green]")
@@ -687,11 +718,11 @@ def config_show() -> None:
 
 @config_app.command("set-default")
 def config_set_default(
-    model: str = typer.Argument(..., help="Model name to use as the default / manual-strategy model.")
+    model: str = typer.Argument(..., help="Model name to use as the default / manual-strategy model, or 'auto'.")
 ) -> None:
     """Set the default model (used by the 'manual' strategy and as a last resort)."""
     cfg = load_config()
-    if cfg.get_model(model) is None:
+    if model != "auto" and cfg.get_model(model) is None:
         console.print(f"[bold red]Unknown model: {model}[/bold red]")
         raise typer.Exit(1)
     cfg.default_model = model
@@ -783,6 +814,207 @@ def config_server(
 
     _save_config_checked(cfg)
     console.print("[bold green]Server settings updated.[/bold green]")
+
+
+@config_app.command("smart-routing")
+def config_smart_routing(
+    enabled: Optional[bool] = typer.Option(None, "--enabled/--disabled", help="Enable runtime-aware automatic routing."),
+    state_file: Optional[str] = typer.Option(None, "--state-file", help="Path to model runtime state JSON."),
+    failure_cooldown_seconds: Optional[int] = typer.Option(None, "--failure-cooldown-seconds", min=1),
+    retry_after_max_seconds: Optional[int] = typer.Option(None, "--retry-after-max-seconds", min=1),
+    local_bonus: Optional[float] = typer.Option(None, "--local-bonus"),
+    free_bonus: Optional[float] = typer.Option(None, "--free-bonus"),
+    success_weight: Optional[float] = typer.Option(None, "--success-weight"),
+    latency_weight: Optional[float] = typer.Option(None, "--latency-weight"),
+    failure_penalty: Optional[float] = typer.Option(None, "--failure-penalty"),
+) -> None:
+    """Show or update generic runtime-aware routing settings."""
+    cfg = load_config()
+    smart = cfg.smart_routing
+    if all(
+        value is None
+        for value in [
+            enabled,
+            state_file,
+            failure_cooldown_seconds,
+            retry_after_max_seconds,
+            local_bonus,
+            free_bonus,
+            success_weight,
+            latency_weight,
+            failure_penalty,
+        ]
+    ):
+        table = Table(title="Smart routing settings")
+        table.add_column("Field")
+        table.add_column("Value")
+        for field in [
+            "enabled",
+            "state_file",
+            "failure_cooldown_seconds",
+            "retry_after_max_seconds",
+            "local_bonus",
+            "free_bonus",
+            "success_weight",
+            "latency_weight",
+            "failure_penalty",
+        ]:
+            table.add_row(field, str(getattr(smart, field)))
+        console.print(table)
+        raise typer.Exit()
+
+    if enabled is not None:
+        smart.enabled = enabled
+    if state_file is not None:
+        smart.state_file = state_file
+    if failure_cooldown_seconds is not None:
+        smart.failure_cooldown_seconds = failure_cooldown_seconds
+    if retry_after_max_seconds is not None:
+        smart.retry_after_max_seconds = retry_after_max_seconds
+    if local_bonus is not None:
+        smart.local_bonus = local_bonus
+    if free_bonus is not None:
+        smart.free_bonus = free_bonus
+    if success_weight is not None:
+        smart.success_weight = success_weight
+    if latency_weight is not None:
+        smart.latency_weight = latency_weight
+    if failure_penalty is not None:
+        smart.failure_penalty = failure_penalty
+
+    _save_config_checked(cfg)
+    console.print("[bold green]Smart routing settings updated.[/bold green]")
+
+
+@config_app.command("cache")
+def config_cache(
+    enabled: Optional[bool] = typer.Option(None, "--enabled/--disabled", help="Enable safe response caching."),
+    path: Optional[str] = typer.Option(None, "--path", help="SQLite cache path."),
+    ttl_seconds: Optional[int] = typer.Option(None, "--ttl-seconds", min=1),
+) -> None:
+    """Show or update safe response-cache settings."""
+    cfg = load_config()
+    cache = cfg.cache
+    if enabled is None and path is None and ttl_seconds is None:
+        table = Table(title="Response cache settings")
+        table.add_column("Field")
+        table.add_column("Value")
+        table.add_row("enabled", str(cache.enabled))
+        table.add_row("path", cache.path)
+        table.add_row("ttl_seconds", str(cache.ttl_seconds))
+        console.print(table)
+        raise typer.Exit()
+
+    if enabled is not None:
+        cache.enabled = enabled
+    if path is not None:
+        cache.path = path
+    if ttl_seconds is not None:
+        cache.ttl_seconds = ttl_seconds
+    _save_config_checked(cfg)
+    console.print("[bold green]Response cache settings updated.[/bold green]")
+
+
+@config_app.command("context")
+def config_context(
+    max_prompt_tokens: Optional[int] = typer.Option(None, "--max-prompt-tokens", min=1),
+    clear_max_prompt_tokens: bool = typer.Option(False, "--clear-max-prompt-tokens"),
+    overflow_strategy: Optional[str] = typer.Option(None, "--overflow-strategy", help="reject or truncate."),
+    preserve_system: Optional[bool] = typer.Option(None, "--preserve-system/--drop-system"),
+    preserve_recent_messages: Optional[int] = typer.Option(None, "--preserve-recent-messages", min=1),
+) -> None:
+    """Show or update generic prompt-budget settings."""
+    cfg = load_config()
+    context = cfg.context
+    if (
+        max_prompt_tokens is None
+        and not clear_max_prompt_tokens
+        and overflow_strategy is None
+        and preserve_system is None
+        and preserve_recent_messages is None
+    ):
+        table = Table(title="Context budget settings")
+        table.add_column("Field")
+        table.add_column("Value")
+        table.add_row("max_prompt_tokens", str(context.max_prompt_tokens))
+        table.add_row("overflow_strategy", context.overflow_strategy)
+        table.add_row("preserve_system", str(context.preserve_system))
+        table.add_row("preserve_recent_messages", str(context.preserve_recent_messages))
+        console.print(table)
+        raise typer.Exit()
+    if clear_max_prompt_tokens and max_prompt_tokens is not None:
+        console.print("[bold red]--max-prompt-tokens and --clear-max-prompt-tokens are mutually exclusive.[/bold red]")
+        raise typer.Exit(1)
+    if overflow_strategy is not None and overflow_strategy not in {"reject", "truncate"}:
+        console.print("[bold red]--overflow-strategy must be reject or truncate.[/bold red]")
+        raise typer.Exit(1)
+
+    if clear_max_prompt_tokens:
+        context.max_prompt_tokens = None
+    elif max_prompt_tokens is not None:
+        context.max_prompt_tokens = max_prompt_tokens
+    if overflow_strategy is not None:
+        context.overflow_strategy = overflow_strategy
+    if preserve_system is not None:
+        context.preserve_system = preserve_system
+    if preserve_recent_messages is not None:
+        context.preserve_recent_messages = preserve_recent_messages
+    _save_config_checked(cfg)
+    console.print("[bold green]Context budget settings updated.[/bold green]")
+
+
+@router_app.command("state")
+def router_state() -> None:
+    """Show automatic-routing runtime state."""
+    from llm_eval_router.model_state import ModelStateStore
+
+    cfg = load_config()
+    table = Table(title="Model runtime state")
+    for column in ["Model", "Successes", "Failures", "Avg latency ms", "Tokens", "Cooldown until", "Last error"]:
+        table.add_column(column)
+    for name, state in ModelStateStore(cfg).all().items():
+        table.add_row(
+            name,
+            str(state.successes),
+            str(state.failures),
+            f"{state.average_latency_ms:.1f}",
+            str(state.total_tokens),
+            str(state.cooldown_until),
+            state.last_error or "",
+        )
+    console.print(table)
+
+
+@router_app.command("reset-state")
+def router_reset_state(model: Optional[str] = typer.Option(None, "--model", help="Only reset this model.")) -> None:
+    """Reset automatic-routing runtime state."""
+    from llm_eval_router.model_state import ModelStateStore
+
+    ModelStateStore(load_config()).reset(model)
+    console.print("[bold green]Router state reset.[/bold green]")
+
+
+@cache_app.command("stats")
+def cache_stats() -> None:
+    """Show response-cache stats."""
+    from llm_eval_router.response_cache import ResponseCache
+
+    stats = ResponseCache(load_config()).stats()
+    table = Table(title="Response cache stats")
+    table.add_column("Field")
+    table.add_column("Value")
+    for key, value in stats.items():
+        table.add_row(str(key), str(value))
+    console.print(table)
+
+
+@cache_app.command("clear")
+def cache_clear() -> None:
+    """Clear the response cache."""
+    from llm_eval_router.response_cache import ResponseCache
+
+    removed = ResponseCache(load_config()).clear()
+    console.print(f"[bold green]Removed {removed} cached response(s).[/bold green]")
 
 
 # ---------------------------------------------------------------------------
