@@ -172,3 +172,70 @@ def test_context_budget_rejects_before_completion(monkeypatch: MonkeyPatch, tmp_
         )
 
     assert response.status_code == 400
+
+
+def test_completion_accepts_openai_content_parts(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[list[dict[str, object]]] = []
+
+    async def fake_complete(
+        messages: list[dict[str, object]],
+        model_name: str,
+        config: Config,
+        **kwargs: object,
+    ) -> tuple[SimpleNamespace, str]:
+        calls.append(messages)
+        return _reply("ok"), model_name
+
+    monkeypatch.setattr(llm_client, "complete", fake_complete)
+    expected_content = [
+        {"type": "text", "text": "please handle this"},
+        {"type": "text", "text": "without a validation error"},
+    ]
+    payload = {
+        "model": "m",
+        "messages": [
+            {
+                "role": "user",
+                "content": expected_content,
+            }
+        ],
+    }
+
+    with TestClient(create_app(_config(tmp_path))) as client:
+        response = client.post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 200
+    assert calls[0][0]["content"] == expected_content
+
+
+def test_completion_normalizes_developer_role(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[list[dict[str, object]]] = []
+
+    async def fake_complete(
+        messages: list[dict[str, object]],
+        model_name: str,
+        config: Config,
+        **kwargs: object,
+    ) -> tuple[SimpleNamespace, str]:
+        calls.append(messages)
+        return _reply("ok"), model_name
+
+    monkeypatch.setattr(llm_client, "complete", fake_complete)
+    payload = {
+        "model": "m",
+        "messages": [
+            {"role": "developer", "content": "You are terse."},
+            {"role": "user", "content": "answer in four words"},
+        ],
+    }
+
+    with TestClient(create_app(_config(tmp_path))) as client:
+        response = client.post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 200
+    assert calls[0][0]["role"] == "system"
+    assert calls[0][0]["content"] == "You are terse."

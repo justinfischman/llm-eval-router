@@ -78,6 +78,20 @@ def _strip_agent_noise(text: str) -> str:
     return _ENV_DETAILS_MARKER.split(text)[0].strip()
 
 
+def _message_text(message: "ChatMessage") -> str:
+    """Return text from either classic string content or OpenAI content parts."""
+    if isinstance(message.content, str):
+        return message.content
+    if message.content is None:
+        return ""
+    parts: List[str] = []
+    for part in message.content:
+        text = part.get("text")
+        if isinstance(text, str):
+            parts.append(text)
+    return "\n".join(parts)
+
+
 def _routing_text(messages: List["ChatMessage"]) -> str:
     """Find the most recent turn that actually reflects a human instruction,
     walking backward from the latest message, so a genuinely new ask
@@ -92,25 +106,33 @@ def _routing_text(messages: List["ChatMessage"]) -> str:
     in the whole conversation clears that bar, falls back to the first
     user turn — the one message that's essentially always genuine.
     """
-    user_msgs = [m for m in messages if m.role == "user" and m.content]
+    user_msgs = [m for m in messages if m.role == "user" and _message_text(m)]
     if not user_msgs:
         return ""
     for m in reversed(user_msgs):
-        stripped = _strip_agent_noise(m.content)
+        stripped = _strip_agent_noise(_message_text(m))
         if len(stripped.split()) >= 4:
             return stripped
-    return _strip_agent_noise(user_msgs[0].content) or user_msgs[0].content
+    first_text = _message_text(user_msgs[0])
+    return _strip_agent_noise(first_text) or first_text
 
 
 class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant", "tool"]
-    content: Optional[str] = None
+    role: Literal["system", "developer", "user", "assistant", "tool", "function"]
+    content: Optional[str | List[Dict[str, object]]] = None
     # Present on an assistant message that is itself calling one or more tools.
-    tool_calls: Optional[List[dict]] = None
+    tool_calls: Optional[List[Dict[str, object]]] = None
     # Present on a "tool" role message: which tool_call this result answers.
     tool_call_id: Optional[str] = None
     # Legacy function-calling name field, still sent by some clients.
     name: Optional[str] = None
+
+    def as_litellm_message(self) -> Dict[str, object]:
+        """Dump the message shape accepted by litellm/provider adapters."""
+        dumped = self.model_dump(exclude_none=True)
+        if dumped["role"] == "developer":
+            dumped["role"] = "system"
+        return dumped
 
 
 class ChatCompletionRequest(BaseModel):
@@ -122,7 +144,7 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = False
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
-    tools: Optional[List[dict]] = Field(
+    tools: Optional[List[Dict[str, object]]] = Field(
         default=None,
         description="OpenAI-style tool/function definitions, forwarded to the underlying model as-is.",
     )
@@ -507,7 +529,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         routing_text = _routing_text(req.messages)
         # exclude_none so a message that never used tool_calls/tool_call_id/name
         # doesn't send those keys as explicit nulls to the underlying provider.
-        messages = [m.model_dump(exclude_none=True) for m in req.messages]
+        messages = [m.as_litellm_message() for m in req.messages]
         try:
             budgeted = budget_messages(messages, cfg)
         except ContextBudgetExceededError as exc:
