@@ -25,6 +25,7 @@ class RoutingStrategy(str, Enum):
 
     INTENT = "intent"    # semantic similarity via `semantic-router` + embeddings
     KEYWORD = "keyword"  # fast substring/keyword match, no embeddings required
+    HYBRID = "hybrid"    # route overlap narrows candidates, scoring chooses among them
     MANUAL = "manual"    # routing disabled, always use `default_model`
     SCORED = "scored"    # choose the best eligible model from config + runtime state
 
@@ -56,12 +57,7 @@ class Tier(str, Enum):
 
 
 class Purpose(str, Enum):
-    """What a model is *for*, beyond raw routing.
-
-    Used to pick specialised models for internal jobs — e.g. the
-    ``SUMMARIZE`` model compresses oversized MCP tool output before it is
-    fed back to the model that requested the tool call.
-    """
+    """What a model is *for*, beyond raw routing."""
 
     GENERAL = "general"
     TOOL_EXEC = "tool_exec"
@@ -104,22 +100,20 @@ class ModelConfig(BaseModel):
         ),
     )
     api_base: Optional[str] = Field(default=None, description="Custom API base URL, e.g. for Ollama or Azure.")
-    tier: Tier = Field(default=Tier.STANDARD, description="Display label — cheap/fast/standard/premium/local.")
+    tier: Tier = Field(default=Tier.STANDARD, description="Display classification label for routing and UI output.")
     supports_tools: bool = Field(
         default=True,
         description=(
-            "Whether this model can handle tool/function-calling. Set False for "
-            "models that error or hallucinate when handed tool schemas — MCP tools "
-            "are then never injected for it. This flag is authoritative; no runtime "
+            "Whether this model can handle caller-supplied tool/function schemas. "
+            "Set False for models that error or hallucinate when handed tool schemas. "
+            "This flag is authoritative; no runtime "
             "capability probing is performed."
         ),
     )
     purpose: Optional[Purpose] = Field(
         default=None,
         description=(
-            "Optional specialisation. A model with purpose 'summarize' is used to "
-            "compress oversized MCP tool output; 'tool_exec' marks a model preferred "
-            "for tool-heavy work."
+            "Optional specialisation label available to routing/scoring and external tooling."
         ),
     )
     escalation_tier: Optional[str] = Field(
@@ -152,7 +146,7 @@ class ModelConfig(BaseModel):
     )
     enabled: bool = Field(default=True, description="Disabled models are skipped by automatic routing.")
     priority: float = Field(default=0.0, description="Config-driven score bonus for automatic routing.")
-    cost_weight: float = Field(default=0.0, description="Config-driven score adjustment; lower-cost models can use higher values.")
+    cost_weight: float = Field(default=0.0, description="Config-driven score adjustment for automatic routing.")
     context_window: Optional[int] = Field(default=None, ge=1, description="Optional context window metadata for routers/evaluators.")
     tags: List[str] = Field(default_factory=list, description="Free-form model labels for external configs/evaluators.")
 
@@ -286,14 +280,19 @@ class ToolPolicyConfig(BaseModel):
 
 
 class MCPConfig(BaseModel):
-    """Top-level MCP gateway settings."""
+    """Client-owned MCP server definitions.
 
-    enabled: bool = Field(default=False, description="Master switch for all MCP behaviour.")
+    The HTTP router does not launch or proxy these servers during normal
+    completions. They are stored here so users can import, test, and export
+    one source of truth for their LLM client's own tool configuration.
+    """
+
+    enabled: bool = Field(default=False, description="Whether MCP server definitions should be exported for clients.")
     servers: List[MCPServerConfig] = Field(default_factory=list)
     tool_policies: List[ToolPolicyConfig] = Field(default_factory=list)
     expose_endpoint: bool = Field(
-        default=True,
-        description="Serve the aggregated tool set as one MCP server at /mcp.",
+        default=False,
+        description="Deprecated compatibility field. The router no longer exposes /mcp.",
     )
     connect_timeout: float = Field(
         default=20.0,
@@ -302,8 +301,7 @@ class MCPConfig(BaseModel):
     max_tool_result_chars: int = Field(
         default=16000,
         description=(
-            "Tool results longer than this are summarized by the model whose purpose "
-            "is 'summarize' (or truncated if no such model is configured)."
+            "Deprecated compatibility field. Tool results are handled by the client."
         ),
     )
 
@@ -462,7 +460,7 @@ class Config(BaseModel):
     routing_strategy: RoutingStrategy = RoutingStrategy.MANUAL
     default_model: Optional[str] = Field(
         default=None,
-        description="Used by the 'manual' strategy, and as a last resort when no route matches under 'intent'/'keyword'.",
+        description="Used by the 'manual' strategy, and as a last resort when no route matches under 'intent'/'keyword'/'hybrid'.",
     )
     encoder: str = Field(
         default="sentence-transformers/all-MiniLM-L6-v2",
@@ -542,8 +540,8 @@ class Config(BaseModel):
                     f"{', '.join(disabled_fallbacks)}."
                 )
 
-        if self.routing_strategy == RoutingStrategy.SCORED and not enabled_names:
-            raise ValueError("routing_strategy 'scored' requires at least one enabled model.")
+        if self.routing_strategy in {RoutingStrategy.SCORED, RoutingStrategy.HYBRID} and not enabled_names:
+            raise ValueError(f"routing_strategy '{self.routing_strategy.value}' requires at least one enabled model.")
 
         # MCP: server names must be unique, and policies must target real models.
         server_names = [s.name for s in self.mcp.servers]

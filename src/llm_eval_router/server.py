@@ -13,11 +13,9 @@ the underlying model via litellm, and any `tool_calls` the model emits are
 carried back out in the response — both for a single completion and for
 each streamed chunk.
 
-When MCP is enabled, the server additionally acts as a bidirectional
-gateway. Inbound, tools aggregated from every configured MCP server are
-offered to the routed model and executed here, so a plain OpenAI client gets
-one finished answer without speaking MCP. Outbound, that same aggregate is
-re-published as a single MCP server at `/mcp`.
+MCP servers are intentionally not launched by this HTTP server. Tool
+definitions supplied by an OpenAI-compatible client are passed through to the
+chosen model, and emitted tool calls are returned to that client to execute.
 """
 from __future__ import annotations
 
@@ -274,49 +272,6 @@ def _accumulate_tool_call_deltas(acc: Dict[int, dict], tool_call_deltas: Any) ->
                     entry["complete"] = True
 
 
-def _build_tool_call_objects(acc: Dict[int, dict]) -> List[Any]:
-    """Turn the accumulator into objects shaped like litellm's own
-    tool-call objects (attribute access: `.id`, `.function.name`,
-    `.function.arguments`) so they can be fed straight into
-    `ToolLoop._execute_round`/`_execute_one` unchanged - those read tool
-    calls with `getattr`, not dict indexing, because that's the shape a
-    non-streaming litellm response gives them."""
-    from types import SimpleNamespace
-
-    calls = []
-    for idx in sorted(acc):
-        entry = acc[idx]
-        calls.append(
-            SimpleNamespace(
-                id=entry["id"],
-                type=entry["type"],
-                function=SimpleNamespace(name=entry["name"], arguments=entry["arguments"]),
-            )
-        )
-    return calls
-
-
-def _tool_call_objects_to_openai(tool_calls: List[Any]) -> List[dict]:
-    """The OpenAI wire shape for a fully-assembled tool_calls array - used
-    both to append the assistant's turn to `working` before executing our
-    own tools, and to hand a caller-owned call back to the client as one
-    consolidated delta instead of replaying the original fragment-by-
-    fragment chunks (simpler, and every OpenAI-compatible client already
-    has to support a tool call arriving in a single chunk, since that's
-    exactly what a non-streaming response's tool_calls looks like)."""
-    return [
-        {
-            "id": getattr(c, "id", None),
-            "type": getattr(c, "type", None) or "function",
-            "function": {
-                "name": getattr(getattr(c, "function", None), "name", None),
-                "arguments": getattr(getattr(c, "function", None), "arguments", "") or "",
-            },
-        }
-        for c in tool_calls
-    ]
-
-
 def _extra_completion_kwargs(req: "ChatCompletionRequest") -> dict:
     """Only forward fields the caller actually set, so we never send a
     stray None where litellm/the provider expects the key to be absent."""
@@ -360,77 +315,21 @@ def _enforce_model_rate_limit(
 
 def create_app(config: Optional[Config] = None) -> FastAPI:
     cfg = config or load_config()
-    mcp_enabled = cfg.mcp.enabled and bool(cfg.mcp.servers)
-
-    # The gateway, its aggregate MCP server and the session manager are all
-    # built per-app rather than as module-level singletons: the SDK's session
-    # manager may only be run once per instance, and create_app() is called
-    # repeatedly (every test, every `serve` invocation).
+    # Tool execution belongs to the client. MCP server definitions may live in
+    # config.yaml so the CLI can import/export/test them, but `serve` must not
+    # launch those processes, expose them, inject their schemas, or run tools.
+    mcp_enabled = False
     gateway = None
-    session_manager = None
-    mcp_asgi_app = None
-    if mcp_enabled:
-        from llm_eval_router.mcp_gateway.gateway import MCPGateway
-
-        gateway = MCPGateway(cfg.mcp)
-
-        if cfg.mcp.expose_endpoint:
-            from mcp.server.streamable_http_manager import (
-                StreamableHTTPASGIApp,
-                StreamableHTTPSessionManager,
-            )
-
-            from llm_eval_router.mcp_gateway.expose import build_aggregate_server
-
-            # Built here (not via `Server.streamable_http_app()`) so the
-            # session manager is ours to run inside FastAPI's lifespan.
-            aggregate = build_aggregate_server(gateway)
-            session_manager = StreamableHTTPSessionManager(app=aggregate)
-            mcp_asgi_app = StreamableHTTPASGIApp(session_manager)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
-        """Connect MCP servers on startup, tear them down on shutdown.
-
-        A failure here is logged and swallowed: the router's core job is
-        proxying completions, and that must keep working even if every MCP
-        server is unreachable.
-        """
-        if gateway is not None:
-            try:
-                statuses = await gateway.start()
-                connected = [s for s in statuses if s.connected]
-                total_tools = sum(s.tool_count for s in connected)
-                logger.info(
-                    "MCP gateway ready: %d/%d server(s), %d tool(s).",
-                    len(connected),
-                    len(statuses),
-                    total_tools,
-                )
-                for status in statuses:
-                    if not status.connected:
-                        logger.warning(
-                            "MCP server '%s' unavailable: %s", status.name, status.error
-                        )
-            except Exception as exc:  # noqa: BLE001 - never block startup
-                logger.error("MCP gateway failed to start: %s", exc)
-
-        if session_manager is not None:
-            async with session_manager.run():
-                yield
-        else:
-            yield
-
-        if gateway is not None:
-            with contextlib.suppress(Exception):
-                await gateway.aclose()
+        yield
 
     app = FastAPI(
         title="llm-eval-router",
         description="Local semantic-routing proxy in front of multiple LLM backends. "
         "All endpoints use a single OpenAI-compatible chat-completion shape, "
-        "including tool/function calling passthrough. Aggregated MCP tools are "
-        "executed server-side and re-exposed at /mcp.",
+        "including tool/function calling passthrough for client-owned tools.",
         version="0.1.0",
         lifespan=lifespan,
     )
@@ -493,21 +392,13 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             )
             return response
 
-    if mcp_asgi_app is not None:
-        # Mounted rather than routed: the streamable-http transport needs the
-        # raw ASGI scope for GET (SSE), POST and DELETE on the same path.
-        app.mount("/mcp", mcp_asgi_app)
-
     @app.get("/health", summary="Liveness check")
     async def health():
-        mcp_status: dict = {"enabled": mcp_enabled}
-        if gateway is not None:
-            statuses = gateway.statuses
-            mcp_status.update(
-                servers_connected=sum(1 for s in statuses if s.connected),
-                servers_total=len(statuses),
-                tools=len(gateway.tools()),
-            )
+        mcp_status: dict = {
+            "enabled": False,
+            "configured_servers": len(cfg.mcp.servers),
+            "server_side_execution": False,
+        }
         return {"status": "ok", "mcp": mcp_status}
 
     @app.get("/v1/models", summary="List configured models")
@@ -665,7 +556,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
 
         try:
             pin_model = req.model if (req.model and req.model != AUTO_MODEL_NAME) else None
-            model_name = pin_model or select_model(routing_text, cfg)
+            model_name = pin_model or select_model(routing_text, cfg, prompt_tokens=budgeted.estimated_tokens)
         except RuntimeError as exc:
             logger.warning("Routing failed for request: %s", exc)
             raise HTTPException(400, str(exc)) from exc
@@ -695,66 +586,14 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 logger.info("Cache hit for model '%s'.", model_name)
                 return JSONResponse(cached)
 
-        # Server-side tool execution. Engaged whenever MCP is on and the
-        # routed model is actually allowed to use tools - streamed or not.
-        # A streaming request used to always skip this (a streamed response
-        # can't be paused mid-flight to run a tool and resume *on the
-        # original connection*), but `_stream_response_with_tools` works
-        # around that by buffering each turn's tool_calls, running ours
-        # server-side between turns, and opening a fresh upstream stream
-        # for the next turn - all under the same client-facing SSE
-        # response, so the caller never sees the seams. Only a genuinely
-        # tool-free request (no MCP tools configured, or the model can't
-        # use tools) takes the original plain-passthrough path.
         if req.stream:
-            if gateway is not None:
-                from llm_eval_router.mcp_gateway.policy import resolve_policy
-
-                stream_policy = resolve_policy(cfg, model_name)
-                if stream_policy.tools_enabled and gateway.tools():
-                    return await _stream_response_with_tools(
-                        messages, model_name, cfg, extra_kwargs, gateway, stream_policy, req.tools
-                    )
             return await _stream_response(messages, model_name, cfg, extra_kwargs)
 
-        tool_outcome = None
-        if gateway is not None:
-            from llm_eval_router.mcp_gateway.loop import ToolLoop
-            from llm_eval_router.mcp_gateway.policy import resolve_policy
-
-            policy = resolve_policy(cfg, model_name)
-            if policy.tools_enabled and gateway.tools():
-                # The loop owns the `tools` argument: it merges the MCP
-                # schemas with whatever the caller sent, so passing ours
-                # through extra_kwargs as well would duplicate them.
-                loop_kwargs = {k: v for k, v in extra_kwargs.items() if k != "tools"}
-                try:
-                    tool_outcome = await ToolLoop(gateway, cfg).run(
-                        messages,
-                        model_name,
-                        policy,
-                        extra_tools=req.tools,
-                        **loop_kwargs,
-                    )
-                except llm_client.NoModelsAvailableError as exc:
-                    logger.warning("Tool loop for '%s' failed: %s", model_name, exc)
-                    raise HTTPException(502, str(exc)) from exc
-
-        if tool_outcome is not None:
-            response, routed_model = tool_outcome.response, tool_outcome.model_name
-            logger.info(
-                "Tool loop for '%s' finished after %d iteration(s), %d call(s)%s",
-                model_name,
-                tool_outcome.iterations,
-                len(tool_outcome.calls),
-                " (hit iteration cap)" if tool_outcome.hit_iteration_cap else "",
-            )
-        else:
-            try:
-                response, routed_model = await llm_client.complete(messages, model_name, cfg, **extra_kwargs)
-            except llm_client.NoModelsAvailableError as exc:
-                logger.warning("Completion for '%s' failed: %s", model_name, exc)
-                raise HTTPException(502, str(exc)) from exc
+        try:
+            response, routed_model = await llm_client.complete(messages, model_name, cfg, **extra_kwargs)
+        except llm_client.NoModelsAvailableError as exc:
+            logger.warning("Completion for '%s' failed: %s", model_name, exc)
+            raise HTTPException(502, str(exc)) from exc
 
         choice = response.choices[0]
         usage = getattr(response, "usage", None)
@@ -786,281 +625,6 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
 
     return app
 
-
-
-async def _stream_response_with_tools(
-    messages: list,
-    model_name: str,
-    cfg: Config,
-    extra_kwargs: dict,
-    gateway: Any,
-    policy: Any,
-    extra_tools: Optional[list],
-) -> StreamingResponse:
-    """Streaming counterpart to ``ToolLoop.run()``: executes the router's
-    own MCP tools server-side even though the response is streamed.
-
-    The complication a plain passthrough stream doesn't have: we don't know
-    until a turn *ends* whether the tool_calls it produced are ours to run
-    (an MCP tool from the gateway) or the caller's own (e.g. Cline's file/
-    search tools, passed in as ``extra_tools`` - the router has no way to
-    execute those, so ToolLoop hands them straight back for the caller to
-    run and resume itself). So tool_call deltas are buffered per turn
-    instead of being forwarded live; plain content deltas are still
-    streamed to the client as they arrive, so text the model "thinks out
-    loud" before calling a tool is still seen immediately. Once a turn
-    resolves to one of our own tools, it's executed invisibly (never
-    forwarded to the client) and a fresh upstream stream is opened for the
-    next turn - all under the same client-facing SSE connection, so from
-    the caller's side this looks exactly like the non-streaming ToolLoop
-    path, just delivered incrementally.
-    """
-    from llm_eval_router.mcp_gateway.loop import ToolLoop
-    from llm_eval_router.mcp_gateway.loop import _FINALIZE_AFTER_TOOL_CAP
-
-    tool_loop = ToolLoop(gateway, cfg)
-    mcp_schemas = gateway.openai_schemas(policy)
-    caller_tools = list(extra_tools or [])
-    all_tools = mcp_schemas + caller_tools
-
-    if not all_tools:
-        # Nothing configured for this model to call, server-side or
-        # otherwise - identical to the plain passthrough path.
-        return await _stream_response(messages, model_name, cfg, extra_kwargs)
-
-    caller_tool_names = {
-        t.get("function", {}).get("name") for t in caller_tools if isinstance(t, dict)
-    }
-    # `tools` is re-added explicitly as `all_tools` below (mirrors
-    # ToolLoop.run()'s `loop_kwargs`) so a client-supplied `tools` list
-    # doesn't shadow the merged set.
-    loop_kwargs = {k: v for k, v in extra_kwargs.items() if k != "tools"}
-    working: List[dict] = list(messages)
-
-    async def event_source():
-        chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
-        created = int(time.time())
-        yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_name, 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n"
-
-        served_by = model_name
-        stream_error: Optional[str] = None
-        finish_reason: Optional[str] = None
-
-        for iteration in range(1, policy.max_iterations + 1):
-            try:
-                chunks, served_by = await llm_client.stream(
-                    working, model_name, cfg, tools=all_tools, **loop_kwargs
-                )
-            except llm_client.NoModelsAvailableError as exc:
-                logger.warning("Streamed tool loop for '%s' failed to start: %s", model_name, exc)
-                stream_error = str(exc)
-                break
-            except (APIConnectionError, MidStreamFallbackError) as exc:
-                # Same transient-upstream-drop case _stream_response already
-                # treats as a warning, just at turn-start instead of
-                # mid-chunk.
-                logger.warning(
-                    "Streamed tool loop for '%s' failed to start a turn (upstream connection issue): %s",
-                    model_name,
-                    exc,
-                )
-                stream_error = str(exc)
-                break
-            except Exception as exc:  # noqa: BLE001
-                # Anything else `llm_client.stream()` can raise directly
-                # (see its own docstring: `_should_fallback` returning False
-                # re-raises the original error as-is instead of wrapping it
-                # in NoModelsAvailableError) - a 400 from a model that
-                # doesn't actually support tool-calling being the case that
-                # exposed this gap. Without this, an uncaught exception here
-                # kills the generator silently: by this point in a
-                # BaseHTTPMiddleware-driven response the headers are already
-                # sent and _request_logging's own exception handler has
-                # already returned, so nothing else in this codebase would
-                # ever see or log the failure - the client just gets a
-                # connection that dies mid-stream with no explanation.
-                logger.exception(
-                    "Streamed tool loop for '%s' failed to start a turn", model_name
-                )
-                stream_error = str(exc)
-                break
-
-            finish_reason = None
-            tool_call_acc: Dict[int, dict] = {}
-            content_parts: List[str] = []
-
-            async with contextlib.aclosing(chunks):
-                try:
-                    async for chunk in chunks:
-                        choice = chunk.choices[0]
-                        delta_obj = choice.delta
-                        content = delta_obj.content or ""
-                        tool_call_deltas = getattr(delta_obj, "tool_calls", None)
-                        finish_reason = getattr(choice, "finish_reason", None) or finish_reason
-
-                        if content:
-                            content_parts.append(content)
-                            payload = {
-                                "id": chunk_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": served_by,
-                                "choices": [
-                                    {"index": 0, "delta": {"content": content}, "finish_reason": None}
-                                ],
-                            }
-                            yield f"data: {json.dumps(payload)}\n\n"
-
-                        if tool_call_deltas:
-                            # Buffered, not forwarded - see docstring: we
-                            # don't yet know if this call is ours to run.
-                            _accumulate_tool_call_deltas(tool_call_acc, tool_call_deltas)
-                except (APIConnectionError, MidStreamFallbackError) as exc:
-                    logger.warning(
-                        "Streamed tool loop for '%s' dropped mid-response (upstream connection closed): %s",
-                        served_by,
-                        exc,
-                    )
-                    stream_error = str(exc)
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("Streamed tool loop for '%s' failed mid-response", served_by)
-                    stream_error = str(exc)
-
-            if stream_error:
-                break
-
-            tool_calls = _build_tool_call_objects(tool_call_acc)
-            full_content = "".join(content_parts)
-
-            if not tool_calls:
-                # Ordinary finish - the model gave a final answer, nothing
-                # left to execute.
-                break
-
-            requested = {
-                getattr(getattr(c, "function", None), "name", None) for c in tool_calls
-            }
-            if requested & caller_tool_names:
-                # A call to one of the caller's own tools - we have no way
-                # to execute it, so it goes back as one consolidated delta
-                # (rather than replaying the original chunk-by-chunk
-                # fragments, which we no longer have) and the stream ends
-                # here, exactly like ToolLoop.run() returning the raw
-                # response early for this same case.
-                tc_payload = {
-                    "id": chunk_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": served_by,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"tool_calls": _tool_call_objects_to_openai(tool_calls)},
-                            "finish_reason": None,
-                        }
-                    ],
-                }
-                yield f"data: {json.dumps(tc_payload)}\n\n"
-                finish_reason = finish_reason or "tool_calls"
-                break
-
-            # Every call belongs to us - run it server-side, invisibly to
-            # the client, and loop back to the model with the results.
-            working.append(
-                {
-                    "role": "assistant",
-                    "content": full_content or None,
-                    "tool_calls": _tool_call_objects_to_openai(tool_calls),
-                }
-            )
-            logger.info(
-                "Streamed tool loop iteration %d/%d for '%s': %d call(s) requested.",
-                iteration,
-                policy.max_iterations,
-                model_name,
-                len(tool_calls),
-            )
-            round_records = await tool_loop._execute_round(tool_calls, policy, working)
-            for record in round_records:
-                logger.info(
-                    "Streamed tool loop call result: '%s' error=%s result_chars=%d summarized=%s",
-                    record.qualified_name,
-                    record.is_error,
-                    record.result_chars,
-                    record.summarized,
-                )
-            finish_reason = None  # more turns to come
-        else:
-            # The for-loop ran out of iterations without ever `break`-ing,
-            # i.e. the model was still requesting tool calls on the very
-            # last allowed round. Stop offering tools and force one final
-            # synthesis stream so the client does not receive an empty
-            # answer after a long invisible tool loop.
-            logger.warning(
-                "Streamed tool loop for '%s' hit its %d-iteration cap.",
-                model_name,
-                policy.max_iterations,
-            )
-            working.append({"role": "user", "content": _FINALIZE_AFTER_TOOL_CAP})
-            try:
-                chunks, served_by = await llm_client.stream(
-                    working, model_name, cfg, **loop_kwargs
-                )
-                async with contextlib.aclosing(chunks):
-                    async for chunk in chunks:
-                        choice = chunk.choices[0]
-                        delta_obj = choice.delta
-                        content = delta_obj.content or ""
-                        finish_reason = getattr(choice, "finish_reason", None) or finish_reason
-                        if content:
-                            payload = {
-                                "id": chunk_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": served_by,
-                                "choices": [
-                                    {"index": 0, "delta": {"content": content}, "finish_reason": None}
-                                ],
-                            }
-                            yield f"data: {json.dumps(payload)}\n\n"
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Streamed tool loop for '%s' failed final synthesis", model_name)
-                stream_error = str(exc)
-            finish_reason = finish_reason or "stop"
-
-        final_payload = {
-            "id": chunk_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": served_by,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": finish_reason or ("error" if stream_error else "stop"),
-                }
-            ],
-        }
-        if stream_error:
-            final_payload["error"] = {"message": stream_error, "type": "mid_stream_error"}
-        yield f"data: {json.dumps(final_payload)}\n\n"
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(
-        event_source(),
-        media_type="text/event-stream",
-        # Best available at header-construction time: HTTP headers must be
-        # finalized before the body starts streaming, but which model
-        # actually serves this request (served_by, inside event_source) can
-        # still change via fallback mid-generator - unlike _stream_response
-        # below, which resolves its model synchronously before creating the
-        # response and so can report the true served_by here. Fixing this
-        # one properly would mean restructuring to resolve the first
-        # candidate before opening the stream; left as model_name (the
-        # originally routed-to name) rather than a broken reference to a
-        # name that only exists inside the generator.
-        headers={"X-Routed-Model": model_name},
-    )
 
 
 async def _stream_response(messages: list, model_name: str, cfg: Config, extra_kwargs: dict) -> StreamingResponse:

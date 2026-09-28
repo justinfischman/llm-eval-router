@@ -9,7 +9,7 @@ or erroring.
 
 ```
                  ┌─────────────────────┐
-   prompt   ───▶ │   routing strategy   │  intent / keyword / manual
+   prompt   ───▶ │   routing strategy   │  intent / keyword / hybrid / manual
                  └──────────┬──────────┘
                             │ model name
                             ▼
@@ -32,10 +32,11 @@ Here is the recommended order of operations to get started:
 
 1. **Initialize**: Run `llm-eval-router init` to create the config file.
 2. **Add Models**: Run `llm-eval-router models add` to add your backends (repeat as needed).
-3. **Set Strategy**: Set your routing strategy with `llm-eval-router routes strategy intent`, `keyword`, or `manual`.
-4. **Configure Routes**: If using `intent` or `keyword` routing, add routes with `llm-eval-router routes add`.
-5. **Configure Fallbacks**: Set up automatic failure handling with `llm-eval-router fallbacks set`.
-6. **Start**: Run `llm-eval-router serve` to start the proxy.
+3. **Set Strategy**: Set your routing strategy with `llm-eval-router routes strategy intent`, `keyword`, `hybrid`, or `manual`.
+4. **Configure Routes**: If using `intent`, `keyword`, or `hybrid` routing, add routes with `llm-eval-router routes add`.
+5. **Configure Tooling**: Import or add MCP servers with `llm-eval-router mcp import` or `mcp add`, then export a client snippet with `llm-eval-router mcp export`.
+6. **Validate**: Run `llm-eval-router doctor` for local setup checks and `llm-eval-router mcp test` for MCP connectivity checks.
+7. **Start**: Run `llm-eval-router serve` to start the proxy.
 
 ## Features
 
@@ -77,6 +78,10 @@ Here is the recommended order of operations to get started:
   each other.
 - **Installable as a uv tool**, with `--help` on every command and command
   group.
+- **Client-owned MCP config export** (`mcp export`) so tools run in the LLM
+  client, not inside the router.
+- **Local readiness checks** (`doctor`) for config, routing, cache, context,
+  MCP exposure and client endpoints, without contacting model providers.
 
 ## Installation
 
@@ -136,7 +141,7 @@ llm-eval-router models add
 #   litellm model string override: [blank]
 #   API key, or env:VAR_NAME: env:OPENAI_API_KEY
 #   API base URL: [blank]
-#   Tier: cheap
+#   Tier: standard
 
 llm-eval-router models add
 #   Name: claude-sonnet
@@ -154,12 +159,19 @@ llm-eval-router routes add
 # 4. (Optional) configure fallback for when a model is rate-limited
 llm-eval-router fallbacks set gpt4o-mini --fallback claude-sonnet
 
-# 5. Run a prompt once-off
+# 5. (Optional) export MCP tools for the client to run directly
+llm-eval-router mcp import --source /path/to/mcp.json
+llm-eval-router mcp configure --enabled
+llm-eval-router mcp export --style streamable-http
+llm-eval-router doctor
+llm-eval-router mcp test
+
+# 6. Run a prompt once-off
 export OPENAI_API_KEY=sk-...
 export ANTHROPIC_API_KEY=sk-ant-...
 llm-eval-router run "fix this python traceback for me"
 
-# 6. Or start the proxy server and hit it like any OpenAI-compatible endpoint
+# 7. Or start the proxy server and hit it like any OpenAI-compatible endpoint
 llm-eval-router serve
 curl http://127.0.0.1:4000/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -173,6 +185,7 @@ Every command and group below supports `--help`.
 | Command | Purpose |
 |---|---|
 | `init` | Create an empty `config.yaml` if one doesn't exist. |
+| `doctor [--json]` | Check local readiness without contacting model providers or MCP servers. |
 | `serve [--host] [--port]` | Start the local OpenAI-compatible proxy (blocking). |
 | `run "<prompt>" [--model NAME]` | Route + evaluate a single prompt, print the answer, exit. |
 | `models add` | Interactively add or update a model backend. |
@@ -183,7 +196,7 @@ Every command and group below supports `--help`.
 | `routes add` | Interactively add or update a route. |
 | `routes list` | Table of configured routes. |
 | `routes remove NAME` | Remove a route. |
-| `routes strategy [intent\|keyword\|manual\|scored]` | Get, or set, the global routing strategy. |
+| `routes strategy [intent\|keyword\|hybrid\|manual\|scored]` | Get, or set, the global routing strategy. |
 | `fallbacks set MODEL -f FALLBACK [-f FALLBACK ...] [--trigger-status ...]` | Configure a model's fallback chain. |
 | `fallbacks list` | Table of configured fallback chains. |
 | `config show` | Print the config file path and contents. |
@@ -195,15 +208,14 @@ Every command and group below supports `--help`.
 | `config context [options]` | Show or update prompt-budget guardrails. |
 | `router state` / `router reset-state` | Inspect or reset automatic-routing runtime state. |
 | `cache stats` / `cache clear` | Inspect or clear the response cache. |
-| `mcp configure [options]` | Show or update gateway-wide MCP settings: enabled, `/mcp` exposure, connect timeout, tool-result size. |
+| `mcp configure [options]` | Show or update MCP client-config settings. |
+| `mcp export [--style streamable-http\|stdio-proxy]` | Print MCP server config for clients to run/connect to tools directly. |
 | `mcp import --source PATH` | Import upstream MCP servers from an existing MCP config file. |
 | `mcp add NAME [options]` | Add or replace one upstream MCP server. |
-| `mcp enable [NAME]` / `mcp disable [NAME]` | Enable or disable the gateway, or one upstream server. |
+| `mcp enable [NAME]` / `mcp disable [NAME]` | Enable or disable client export, or one MCP server entry. |
 | `mcp list` / `mcp test` / `mcp tools` / `mcp call` | Inspect, test, list, or directly call configured MCP tools. |
 | `tools policy MODEL [--allow ...] [--deny ...]` | Configure which MCP tools a model may call and how many tool rounds it gets. |
 | `tools show [MODEL]` | Show configured tool policies or one model's effective policy. |
-| `orchestrator show` | Show the built-in recursive orchestrator tool settings. |
-| `orchestrator configure [options]` | Configure the app-provided `orchestrator.orchestrate` MCP tool. |
 
 ## Configuration file
 
@@ -227,7 +239,7 @@ models:
     litellm_model: null      # defaults to "<provider>/<name>"
     api_key: env:OPENAI_API_KEY
     api_base: null
-    tier: cheap
+    tier: standard
     supports_tools: true
     purpose: null
     escalation_tier: null
@@ -271,30 +283,11 @@ context:
   preserve_recent_messages: 8
 mcp:
   enabled: false
-  expose_endpoint: true
+  expose_endpoint: false
   connect_timeout: 20.0
   max_tool_result_chars: 16000
   servers: []
   tool_policies: []
-orchestrator:
-  enabled: false
-  model: null
-  max_depth: 4
-  status_field: status
-  retry_before_escalate: {}
-  memory_server: memory
-  memory:
-    entity_type_task: task_node
-    entity_type_file: file
-    relation_parent_child: parent_of
-    relation_modifies: modifies
-    relation_invalidates: invalidates
-  lock:
-    backend: file
-    path: ~/.llm-eval-router/orchestrator/locks
-    scope: per_root_task
-    timeout_seconds: 5.0
-    stale_after_seconds: 300.0
 ```
 
 The CLI has a command for every runtime configuration field above. Use
@@ -302,10 +295,33 @@ The CLI has a command for every runtime configuration field above. Use
 argument shapes. Enum-style fields are surfaced directly in help:
 providers are `openai`, `anthropic`, `ollama`, `openrouter`, `azure`,
 `gemini`, `vertex_ai`, `huggingface`, `cohere`, `mistral`; routing
-strategies are `intent`, `keyword`, `manual`, `scored`; model tiers are `cheap`,
-`fast`, `standard`, `premium`, `local`, `free`; model purposes are
-`general`, `tool_exec`, `summarize`, `memory`; MCP transports are `stdio`,
-`http`, `sse`; orchestrator lock scopes are `per_root_task` and `global`.
+strategies are `intent`, `keyword`, `hybrid`, `manual`, `scored`; model
+purposes are `general`, `tool_exec`, `summarize`, `memory`; MCP transports
+are `stdio`, `http`, `sse`.
+
+## Client setup
+
+Run `llm-eval-router serve`, then point OpenAI-compatible clients at:
+
+```text
+http://127.0.0.1:4000/v1
+```
+
+For MCP-capable clients, export a generic snippet:
+
+```bash
+llm-eval-router mcp export --style streamable-http
+```
+
+Clients that cannot connect to a remote MCP URL directly can usually use a
+stdio proxy snippet instead:
+
+```bash
+llm-eval-router mcp export --style stdio-proxy
+```
+
+The router does not expose `/mcp` or execute tools. `mcp export` emits the
+configured upstream MCP servers so the client can own tool execution.
 
 ## Routing strategies, in more depth
 
@@ -313,15 +329,23 @@ strategies are `intent`, `keyword`, `manual`, `scored`; model tiers are `cheap`,
 |---|---|---|---|
 | `intent` | Embeds the prompt and each route's example utterances, routes to the closest match by cosine similarity | Loads a HuggingFace encoder on first use | Natural-language prompts where exact wording varies |
 | `keyword` | Case-insensitive substring match against each route's literal keyword list | Free, instant | Deterministic rules, no ML dependency needed at runtime |
+| `hybrid` | Finds overlapping configured routes, filters unavailable/oversized models, then scores within those candidates. If no route overlaps, it scores only generic models. | Free, instant | General traffic plus specialty routes without letting specialty models win unrelated prompts |
 | `manual` | No matching at all — every prompt goes to `default_model` | Free | Getting started, or when you simply don't want dynamic routing |
 | `scored` | Ranks all enabled configured models using runtime state and config metadata | Free | Generic `auto` routing without hand-maintaining routes |
 
-If a client sends model `auto`, or `default_model` is `auto`, the router uses
-scored selection. `keyword` and `intent` route matches still win when their
-target model is enabled and not cooling down; otherwise the router falls back
-to the best available scored model. Runtime state is stored in
-`smart_routing.state_file` and can be inspected/reset with `router state` and
-`router reset-state`.
+If a client sends model `auto`, the configured strategy chooses the model. When
+`default_model` is `auto`, `manual`, `keyword`, and `intent` can fall back to
+scored selection if no usable explicit model is available. Runtime state is
+stored in `smart_routing.state_file` and can be inspected/reset with
+`router state` and `router reset-state`.
+
+`hybrid` is the safest default for mixed general/specialty setups: route
+utterances define candidate pools, and the runtime score chooses among the
+matched models. A prompt with no route overlap is sent only to generic
+candidates: models with `purpose: general` if any exist, otherwise the
+configured `default_model` and models that are not route targets. When
+`context_window` is set on a model, `hybrid` skips it for prompts estimated to
+exceed that window.
 
 Scoring is deliberately generic: the router never hardcodes particular model
 names or tool stacks. It combines configured model metadata (`enabled`,
@@ -338,9 +362,8 @@ returns a 400 for oversized prompts; `truncate` keeps system messages and the
 most recent configured number of messages.
 
 The response cache is disabled by default and only applies to safe plain
-requests: non-streaming, successful completions with no caller tools and no
-server-side MCP tool loop. This avoids replaying filesystem, shell, git, or
-other tool side effects from cache.
+requests: non-streaming, successful completions with no caller tools. This
+avoids replaying filesystem, shell, git, or other tool side effects from cache.
 
 ## Fallback behavior
 
@@ -414,21 +437,17 @@ only copy of what actually happened server-side.
 
 Each HTTP request gets a short id (also returned as the `X-Request-Id`
 response header), and that id is stamped onto every log line the request
-triggers — including the model it was routed to and every MCP tool call
-it made — so you can grep the log for one id and see the whole story:
+triggers, including the model it was routed to, so you can grep the log for
+one id and see the request path:
 
 ```
 2026-09-18 13:12:48 INFO [req-3ea8a9f9] llm_eval_router.server: POST /v1/chat/completions - start
 2026-09-18 13:12:48 INFO [req-3ea8a9f9] llm_eval_router.server: Routed to 'coder' (pinned=False, stream=False, tools=4)
-2026-09-18 13:12:49 INFO [req-3ea8a9f9] llm_eval_router.mcp_gateway.gateway: Tool call start: 'shell.run' args=['command']
-2026-09-18 13:12:50 WARNING [req-3ea8a9f9] llm_eval_router.mcp_gateway.gateway: Tool call returned an error: 'shell.run' in 842.1ms
 2026-09-18 13:12:50 INFO [req-3ea8a9f9] llm_eval_router.server: POST /v1/chat/completions - 200 in 1820.4ms
 ```
 
-A tool call's *arguments* are never logged (only their key names) — they
-routinely carry file contents or secrets — but every call's timing,
-success/failure, and (on failure) the full exception with traceback are
-always in the file, even when the console is quiet.
+Tool calls are returned to the client to execute, so tool-side logs live with
+the client/tool host rather than in the router log.
 
 Control verbosity, in order of precedence:
 
@@ -461,11 +480,10 @@ src/llm_eval_router/
   router.py           # intent / keyword / manual model-selection strategies
   llm_client.py       # async litellm calls + fallback-chain walking
   logging_config.py   # console + rotating-file logging setup
-  request_context.py  # per-request/per-tool-call correlation id
+  request_context.py  # per-request correlation id
   server.py           # FastAPI app: /v1/chat/completions, /v1/models, /health
-  main.py             # typer CLI: init, serve, run, config/model/MCP/orchestrator commands
-  mcp_gateway/         # MCP client aggregation, tool-call loop, policy
-  orchestrator/        # app-provided MCP tool: plan, dispatch, validate, recurse
+  main.py             # typer CLI: init, serve, run, config/model/MCP commands
+  mcp_gateway/         # MCP config import/test/debug helpers
 tests/
   test_router.py         # unit tests for the keyword/manual routing logic
   test_logging_config.py # logging setup + request-id correlation

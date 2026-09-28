@@ -17,6 +17,7 @@ from rich.console import Console
 from rich.table import Table
 
 from llm_eval_router import __version__
+from llm_eval_router.client_config import ConfigDoctor, MCPExportStyle, mcp_client_config
 from llm_eval_router.config import (
     CONFIG_FILE,
     Config,
@@ -50,12 +51,11 @@ orchestrator_app = typer.Typer(
     help="Configure the built-in recursive orchestrator MCP tool.", no_args_is_help=True
 )
 mcp_app = typer.Typer(
-    help="Manage MCP servers: import them from an existing mcp.json, test them, "
-    "list their tools and call one directly.",
+    help="Manage client-owned MCP server definitions: import/export/test them without making the router run tools.",
     no_args_is_help=True,
 )
 tools_app = typer.Typer(
-    help="Control which MCP tools each model is allowed to call.", no_args_is_help=True
+    help="Inspect legacy MCP tool-policy settings.", no_args_is_help=True
 )
 router_app = typer.Typer(help="Inspect and reset automatic-routing runtime state.", no_args_is_help=True)
 cache_app = typer.Typer(help="Inspect and clear the safe response cache.", no_args_is_help=True)
@@ -64,7 +64,6 @@ app.add_typer(models_app, name="models")
 app.add_typer(routes_app, name="routes")
 app.add_typer(fallbacks_app, name="fallbacks")
 app.add_typer(config_app, name="config")
-app.add_typer(orchestrator_app, name="orchestrator")
 app.add_typer(mcp_app, name="mcp")
 app.add_typer(tools_app, name="tools")
 app.add_typer(router_app, name="router")
@@ -185,6 +184,39 @@ def init() -> None:
 
 
 @app.command()
+def doctor(
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Print machine-readable diagnostics.",
+    )
+) -> None:
+    """Check local readiness without contacting model providers or MCP servers."""
+    cfg = load_config()
+    diagnostics = ConfigDoctor(cfg, CONFIG_FILE.exists()).run()
+
+    if json_output:
+        console.print(json.dumps([item.__dict__ for item in diagnostics], indent=2))
+    else:
+        table = Table(title="Local readiness")
+        table.add_column("Status")
+        table.add_column("Check")
+        table.add_column("Detail")
+        styles = {"ok": "green", "warn": "yellow", "error": "red"}
+        for item in diagnostics:
+            table.add_row(
+                f"[{styles[item.status]}]{item.status}[/{styles[item.status]}]",
+                item.check,
+                item.detail,
+            )
+        console.print(table)
+        console.print("[dim]Connectivity checks live under `llm-eval-router mcp test`.[/dim]")
+
+    if any(item.status == "error" for item in diagnostics):
+        raise typer.Exit(1)
+
+
+@app.command()
 def serve(
     ctx: typer.Context,
     host: Optional[str] = typer.Option(None, help="Override the configured host."),
@@ -235,6 +267,7 @@ def run(
     server running — handy for quick checks or scripting.
     """
     from llm_eval_router import llm_client
+    from llm_eval_router.context_budget import estimate_tokens
     from llm_eval_router.router import select_model
 
     cfg = load_config()
@@ -243,7 +276,8 @@ def run(
         raise typer.Exit(1)
 
     try:
-        model_name = model or select_model(prompt, cfg)
+        prompt_tokens = estimate_tokens([{"role": "user", "content": prompt}])
+        model_name = model or select_model(prompt, cfg, prompt_tokens=prompt_tokens)
     except RuntimeError as exc:
         console.print(f"[bold red]{exc}[/bold red]")
         raise typer.Exit(1)
@@ -367,8 +401,7 @@ def models_set_caps(
     purpose: Optional[Purpose] = typer.Option(
         None,
         "--purpose",
-        help="Specialisation: general, tool_exec, summarize or memory. "
-        "The 'summarize' model compresses oversized tool output.",
+        help="Specialisation: general, tool_exec, summarize or memory.",
     ),
     clear_purpose: bool = typer.Option(
         False, "--clear-purpose", help="Remove any purpose currently set on the model."
@@ -434,7 +467,7 @@ def models_configure(
     ),
     clear_api_base: bool = typer.Option(False, "--clear-api-base", help="Remove the API base URL."),
     tier: Optional[Tier] = typer.Option(
-        None, "--tier", help="Display tier. Choices: cheap, fast, standard, premium, local, free."
+        None, "--tier", help="Display classification label for routing and UI output."
     ),
     supports_tools: Optional[bool] = typer.Option(
         None,
@@ -582,7 +615,7 @@ def models_configure(
 @routes_app.command("strategy")
 def routes_strategy(
     value: Optional[RoutingStrategy] = typer.Argument(
-        None, help="One of: intent, keyword, manual. Omit to print the current strategy."
+        None, help="One of: intent, keyword, hybrid, manual, scored. Omit to print the current strategy."
     )
 ) -> None:
     """Get or set the global routing strategy."""
@@ -1228,12 +1261,12 @@ def mcp_configure(
     enabled: Optional[bool] = typer.Option(
         None,
         "--enabled/--disabled",
-        help="Master switch for MCP. Disabled means no upstream tools and no /mcp endpoint.",
+        help="Whether MCP server definitions should be exported for clients.",
     ),
     expose_endpoint: Optional[bool] = typer.Option(
         None,
         "--expose-endpoint/--hide-endpoint",
-        help="Whether `serve` re-publishes the aggregated tools as an MCP server at /mcp.",
+        help="Deprecated compatibility setting. `serve` no longer exposes /mcp.",
     ),
     connect_timeout: Optional[float] = typer.Option(
         None,
@@ -1245,14 +1278,13 @@ def mcp_configure(
         None,
         "--max-tool-result-chars",
         min=1,
-        help="Maximum tool-result characters before summarizing or truncating for the model.",
+        help="Deprecated compatibility setting. Tool results are handled by the client.",
     ),
 ) -> None:
-    """Show or update gateway-wide MCP settings.
+    """Show or update MCP client-config settings.
 
     Individual upstream servers are managed with `mcp add`, `mcp import`,
-    `mcp enable`, and `mcp disable`; this command controls the gateway around
-    those servers.
+    `mcp enable`, and `mcp disable`.
     """
     cfg = load_config()
     if (
@@ -1261,7 +1293,7 @@ def mcp_configure(
         and connect_timeout is None
         and max_tool_result_chars is None
     ):
-        table = Table(title="MCP gateway settings")
+        table = Table(title="MCP client-config settings")
         table.add_column("Field")
         table.add_column("Value")
         table.add_row("enabled", str(cfg.mcp.enabled))
@@ -1281,7 +1313,46 @@ def mcp_configure(
         cfg.mcp.max_tool_result_chars = max_tool_result_chars
 
     _save_config_checked(cfg)
-    console.print("[bold green]MCP gateway settings updated.[/bold green]")
+    console.print("[bold green]MCP client-config settings updated.[/bold green]")
+
+
+@mcp_app.command("export")
+def mcp_export(
+    style: MCPExportStyle = typer.Option(
+        MCPExportStyle.STREAMABLE_HTTP,
+        "--style",
+        help="Client config shape: streamable-http or stdio-proxy.",
+    ),
+    name: str = typer.Option(
+        "llm-eval-router",
+        "--name",
+        help="Server name to place in the exported mcpServers block.",
+    ),
+    public_host: Optional[str] = typer.Option(
+        None,
+        "--public-host",
+        help="Host clients should use. Defaults to configured host; 0.0.0.0 exports as 127.0.0.1.",
+    ),
+    proxy_command: str = typer.Option(
+        "npx",
+        "--proxy-command",
+        help="Command used by --style stdio-proxy.",
+    ),
+) -> None:
+    """Print a generic MCP client configuration snippet.
+
+    The router does not proxy or execute tools. This exports the configured
+    upstream MCP servers so an LLM client can run/connect to them directly.
+    """
+    cfg = load_config()
+    snippet = mcp_client_config(
+        cfg,
+        style,
+        server_name=name,
+        public_host=public_host,
+        proxy_command=proxy_command,
+    )
+    console.print(json.dumps(snippet, indent=2))
 
 
 @mcp_app.command("import")
@@ -1300,7 +1371,7 @@ def mcp_import(
         False, "--overwrite", help="Replace servers that already exist by name."
     ),
     enable: bool = typer.Option(
-        True, "--enable/--no-enable", help="Turn the MCP gateway on after importing."
+        True, "--enable/--no-enable", help="Mark MCP definitions enabled for client export after importing."
     ),
 ) -> None:
     """Import MCP servers from the mcp.json another client already uses.
@@ -1467,7 +1538,7 @@ def mcp_list() -> None:
         console.print("No MCP servers configured.")
         raise typer.Exit()
 
-    table = Table(title=f"MCP servers (gateway {'enabled' if cfg.mcp.enabled else 'disabled'})")
+    table = Table(title=f"MCP servers (client export {'enabled' if cfg.mcp.enabled else 'disabled'})")
     table.add_column("Name")
     table.add_column("Transport")
     table.add_column("Target")
@@ -1488,15 +1559,15 @@ def mcp_list() -> None:
 @mcp_app.command("enable")
 def mcp_enable(
     name: Optional[str] = typer.Argument(
-        None, help="Server to enable. Omit to turn the whole MCP gateway on."
+        None, help="Server to enable. Omit to turn MCP client export on."
     )
 ) -> None:
-    """Turn the MCP gateway on, or re-enable one server."""
+    """Turn MCP client export on, or re-enable one server."""
     cfg = load_config()
     if name is None:
         cfg.mcp.enabled = True
         save_config(cfg)
-        console.print("[bold green]MCP gateway enabled.[/bold green]")
+        console.print("[bold green]MCP client export enabled.[/bold green]")
         return
 
     server = cfg.mcp.get_server(name)
@@ -1511,15 +1582,15 @@ def mcp_enable(
 @mcp_app.command("disable")
 def mcp_disable(
     name: Optional[str] = typer.Argument(
-        None, help="Server to disable. Omit to turn the whole MCP gateway off."
+        None, help="Server to disable. Omit to turn MCP client export off."
     )
 ) -> None:
-    """Turn the MCP gateway off, or disable one server."""
+    """Turn MCP client export off, or disable one server."""
     cfg = load_config()
     if name is None:
         cfg.mcp.enabled = False
         save_config(cfg)
-        console.print("[bold green]MCP gateway disabled.[/bold green]")
+        console.print("[bold green]MCP client export disabled.[/bold green]")
         return
 
     server = cfg.mcp.get_server(name)
@@ -1539,8 +1610,8 @@ def mcp_test(
 ) -> None:
     """Connect to MCP servers and report what each one offers.
 
-    A server that fails is reported, not fatal — the same degradation the
-    running gateway applies, so this shows exactly what `serve` would see.
+    A server that fails is reported, not fatal. This is a setup/debug helper;
+    `serve` does not connect to or execute MCP tools.
     """
     cfg = load_config()
     _require_mcp_servers(cfg)

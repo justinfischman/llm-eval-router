@@ -14,7 +14,7 @@ model that can't use them produces errors or hallucinated calls.
 """
 from __future__ import annotations
 
-from typing import Iterable, List, Optional
+from typing import Any, Iterable, List, Optional
 
 from llm_eval_router.config import Config, ModelConfig, ToolPolicyConfig
 
@@ -71,6 +71,10 @@ class ToolPolicy:
         if any(_matches(p, qualified_name) for p in self.deny):
             return False
         return any(_matches(p, qualified_name) for p in self.allow)
+
+    def filter_tools(self, tools: Iterable[Any]) -> List[Any]:
+        """Subset of tools this model may call, order preserved."""
+        return [t for t in tools if self.permits(t.qualified_name)]
 
     def filter(self, qualified_names: Iterable[str]) -> List[str]:
         """Subset of names this model may call, order preserved."""

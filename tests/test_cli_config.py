@@ -9,12 +9,15 @@ from typer.testing import CliRunner
 import llm_eval_router.config as config_module
 import llm_eval_router.main as main_module
 from llm_eval_router.config import (
+    CacheConfig,
     Config,
+    ContextConfig,
     MCPConfig,
     MCPServerConfig,
     MCPTransport,
     ModelConfig,
     Provider,
+    Purpose,
     load_config,
     save_config,
 )
@@ -127,7 +130,7 @@ def test_models_configure_updates_every_runtime_model_field(
     assert model.rate_limit_per_minute == 12
 
 
-def test_mcp_and_orchestrator_commands_update_gateway_and_tool_settings(
+def test_mcp_command_updates_client_config_settings(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _use_temp_config(monkeypatch, tmp_path)
@@ -161,49 +164,11 @@ def test_mcp_and_orchestrator_commands_update_gateway_and_tool_settings(
     )
     assert mcp_result.exit_code == 0, mcp_result.output
 
-    orchestrator_result = runner.invoke(
-        main_module.app,
-        [
-            "orchestrator",
-            "configure",
-            "--enabled",
-            "--model",
-            "planner",
-            "--max-depth",
-            "6",
-            "--status-field",
-            "step_status",
-            "--retry-before-escalate",
-            "14b=2",
-            "--memory-server",
-            "memory",
-            "--entity-type-task",
-            "work_item",
-            "--lock-scope",
-            "global",
-            "--lock-timeout-seconds",
-            "2.5",
-            "--lock-stale-after-seconds",
-            "120",
-        ],
-    )
-    assert orchestrator_result.exit_code == 0, orchestrator_result.output
-
     cfg = load_config()
     assert cfg.mcp.enabled is True
     assert cfg.mcp.expose_endpoint is False
     assert cfg.mcp.connect_timeout == 3.5
     assert cfg.mcp.max_tool_result_chars == 2048
-    assert cfg.orchestrator.enabled is True
-    assert cfg.orchestrator.model == "planner"
-    assert cfg.orchestrator.max_depth == 6
-    assert cfg.orchestrator.status_field == "step_status"
-    assert cfg.orchestrator.retry_before_escalate == {"14b": 2}
-    assert cfg.orchestrator.memory_server == "memory"
-    assert cfg.orchestrator.memory.entity_type_task == "work_item"
-    assert cfg.orchestrator.lock.scope == "global"
-    assert cfg.orchestrator.lock.timeout_seconds == 2.5
-    assert cfg.orchestrator.lock.stale_after_seconds == 120
 
 
 def test_help_lists_new_configuration_groups(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -212,9 +177,108 @@ def test_help_lists_new_configuration_groups(monkeypatch: pytest.MonkeyPatch, tm
     result = runner.invoke(main_module.app, ["--help"])
 
     assert result.exit_code == 0, result.output
-    assert "orchestrator" in result.output
+    assert "orchestrator" not in result.output
     assert "config" in result.output
     assert "mcp" in result.output
+
+
+def test_mcp_export_prints_generic_client_snippets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _use_temp_config(monkeypatch, tmp_path)
+    save_config(
+        Config(
+            mcp=MCPConfig(
+                enabled=True,
+                servers=[
+                    MCPServerConfig(
+                        name="filesystem",
+                        transport=MCPTransport.STDIO,
+                        command="npx",
+                        args=["-y", "@modelcontextprotocol/server-filesystem", str(tmp_path)],
+                    ),
+                    MCPServerConfig(
+                        name="search",
+                        transport=MCPTransport.HTTP,
+                        url="https://mcp.example.test/mcp",
+                    ),
+                ],
+            )
+        )
+    )
+
+    http_result = runner.invoke(
+        main_module.app,
+        ["mcp", "export", "--style", "streamable-http", "--name", "router"],
+    )
+    assert http_result.exit_code == 0, http_result.output
+    assert '"filesystem"' in http_result.output
+    assert '"command": "npx"' in http_result.output
+    assert '"@modelcontextprotocol/server-filesystem"' in http_result.output
+    assert '"search"' in http_result.output
+    assert '"url": "https://mcp.example.test/mcp"' in http_result.output
+
+    proxy_result = runner.invoke(
+        main_module.app,
+        [
+            "mcp",
+            "export",
+            "--style",
+            "stdio-proxy",
+            "--public-host",
+            "router.internal",
+        ],
+    )
+    assert proxy_result.exit_code == 0, proxy_result.output
+    assert '"command": "npx"' in proxy_result.output
+    assert "router.internal" not in proxy_result.output
+
+
+def test_doctor_reports_readiness_without_runtime_connections(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _use_temp_config(monkeypatch, tmp_path)
+    save_config(
+        Config(
+            default_model="auto",
+            models=[
+                ModelConfig(name="general", provider=Provider.OPENAI, purpose=Purpose.GENERAL),
+                ModelConfig(name="summarizer", provider=Provider.OPENAI, purpose=Purpose.SUMMARIZE),
+            ],
+            mcp=MCPConfig(
+                enabled=True,
+                expose_endpoint=True,
+                servers=[
+                    MCPServerConfig(
+                        name="memory",
+                        transport=MCPTransport.STDIO,
+                        command="echo",
+                    )
+                ],
+            ),
+            cache=CacheConfig(enabled=True, ttl_seconds=30),
+            context=ContextConfig(max_prompt_tokens=1000),
+        )
+    )
+
+    result = runner.invoke(main_module.app, ["doctor", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert '"status": "ok"' in result.output
+    assert "client endpoints" in result.output
+    assert "mcp client config" in result.output
+
+
+def test_doctor_exits_nonzero_for_missing_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _use_temp_config(monkeypatch, tmp_path)
+    save_config(Config())
+
+    result = runner.invoke(main_module.app, ["doctor", "--json"])
+
+    assert result.exit_code == 1, result.output
+    assert "no models configured" in result.output
 
 
 def test_smart_routing_and_cache_commands_update_config(
