@@ -80,17 +80,17 @@ def test_mcp_config_does_not_start_or_expose_router_side_gateway() -> None:
     app = create_app(_config(_mcp_config()))
     with TestClient(app) as client:
         health = client.get("/health").json()
-        tools = client.get("/v1/tools").json()
+        tools_status = client.get("/v1/tools").status_code
         mcp_status = client.get("/mcp").status_code
 
     assert app.state.gateway is None
     assert mcp_status == 404
+    assert tools_status == 404
     assert health["mcp"] == {
         "enabled": False,
         "configured_servers": 1,
         "server_side_execution": False,
     }
-    assert tools == {"object": "list", "data": [], "mcp_enabled": False}
 
 
 def test_completion_passes_caller_tools_through_without_executing_them(monkeypatch) -> None:

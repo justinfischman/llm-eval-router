@@ -154,20 +154,6 @@ class ChatCompletionResponse(BaseModel):
     usage: Usage
 
 
-class ToolCallRequest(BaseModel):
-    """Body for POST /v1/tools/call."""
-
-    name: str = Field(
-        ...,
-        description="Qualified ('git.status') or wire ('git__status') tool name.",
-    )
-    arguments: dict = Field(default_factory=dict, description="Tool arguments.")
-    model: Optional[str] = Field(
-        default=None,
-        description="Enforce this model's tool policy for the call, if given.",
-    )
-
-
 def _serialize_tool_calls(tool_calls: Any) -> Optional[List[dict]]:
     """Normalize litellm's tool_call objects into plain OpenAI-shape dicts.
 
@@ -285,6 +271,41 @@ def _extra_completion_kwargs(req: "ChatCompletionRequest") -> dict:
     if req.max_tokens is not None:
         extra["max_tokens"] = req.max_tokens
     return extra
+
+
+def _cached_response_text(payload: dict[str, object]) -> str:
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        return ""
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    return content if isinstance(content, str) else ""
+
+
+def _cached_finish_reason(payload: dict[str, object]) -> str:
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "stop"
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        return "stop"
+    finish_reason = choice.get("finish_reason")
+    return finish_reason if isinstance(finish_reason, str) else "stop"
+
+
+def _cached_int(payload: dict[str, object], key: str, default: int) -> int:
+    value = payload.get(key)
+    return value if isinstance(value, int) else default
+
+
+def _cached_str(payload: dict[str, object], key: str, default: str) -> str:
+    value = payload.get(key)
+    return value if isinstance(value, str) else default
 
 
 def _enforce_model_rate_limit(
@@ -428,61 +449,6 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             ],
         }
 
-    @app.get("/v1/tools", summary="List aggregated MCP tools")
-    async def list_tools(model: Optional[str] = None):
-        """Every aggregated tool, optionally filtered to what `model` may call."""
-        if gateway is None:
-            return {"object": "list", "data": [], "mcp_enabled": False}
-
-        from llm_eval_router.mcp_gateway.policy import resolve_policy
-
-        policy = resolve_policy(app.state.config, model) if model else None
-        return {
-            "object": "list",
-            "mcp_enabled": True,
-            "data": [
-                {
-                    "name": t.qualified_name,
-                    "wire_name": t.wire_name,
-                    "server": t.server,
-                    "description": t.description,
-                    "input_schema": t.tool.input_schema,
-                    "permitted": policy.permits(t.qualified_name) if policy else True,
-                }
-                for t in gateway.tools()
-            ],
-        }
-
-    @app.post("/v1/tools/call", summary="Invoke an aggregated MCP tool directly")
-    async def call_tool(req: ToolCallRequest):
-        """Call one tool by name, bypassing the model. Useful for debugging.
-
-        If `model` is given, that model's policy is enforced — so this endpoint
-        can't be used to escape a restriction the model itself has.
-        """
-        if gateway is None:
-            raise HTTPException(404, "MCP is not enabled on this server.")
-
-        if req.model:
-            from llm_eval_router.mcp_gateway.policy import resolve_policy
-
-            tool = gateway.get(req.name)
-            qualified = tool.qualified_name if tool else req.name
-            policy = resolve_policy(app.state.config, req.model)
-            if not policy.permits(qualified):
-                raise HTTPException(
-                    403,
-                    f"Tool '{qualified}' is not permitted for model '{req.model}'.",
-                )
-
-        result = await gateway.call_tool(req.name, req.arguments)
-        return {
-            "name": result.qualified_name,
-            "content": result.text,
-            "structured_content": result.structured,
-            "is_error": result.is_error,
-        }
-
     @app.get("/v1/router/state", summary="Inspect automatic-routing runtime state")
     async def router_state():
         store = ModelStateStore(app.state.config)
@@ -574,7 +540,6 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         cache = ResponseCache(cfg)
         use_cache = bool(
             cfg.cache.enabled
-            and not req.stream
             and gateway is None
             and not req.tools
             and "tools" not in extra_kwargs
@@ -584,10 +549,20 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             cached = cache.get(response_cache_key)
             if cached is not None:
                 logger.info("Cache hit for model '%s'.", model_name)
+                if req.stream:
+                    return _stream_cached_response(cached)
                 return JSONResponse(cached)
 
         if req.stream:
-            return await _stream_response(messages, model_name, cfg, extra_kwargs)
+            return await _stream_response(
+                messages,
+                model_name,
+                req.model or AUTO_MODEL_NAME,
+                cfg,
+                extra_kwargs,
+                cache,
+                response_cache_key,
+            )
 
         try:
             response, routed_model = await llm_client.complete(messages, model_name, cfg, **extra_kwargs)
@@ -627,7 +602,64 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
 
 
 
-async def _stream_response(messages: list, model_name: str, cfg: Config, extra_kwargs: dict) -> StreamingResponse:
+def _stream_cached_response(cached: dict[str, object]) -> StreamingResponse:
+    routed_model = _cached_str(cached, "routed_model", _cached_str(cached, "model", AUTO_MODEL_NAME))
+    model = _cached_str(cached, "model", routed_model)
+    chunk_id = _cached_str(cached, "id", f"chatcmpl-{uuid.uuid4().hex}")
+    created = _cached_int(cached, "created", int(time.time()))
+    content = _cached_response_text(cached)
+    finish_reason = _cached_finish_reason(cached)
+
+    async def event_source():
+        first_payload = {
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [
+                {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+            ],
+        }
+        yield f"data: {json.dumps(first_payload)}\n\n"
+        if content:
+            content_payload = {
+                "id": chunk_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [
+                    {"index": 0, "delta": {"content": content}, "finish_reason": None}
+                ],
+            }
+            yield f"data: {json.dumps(content_payload)}\n\n"
+        final_payload = {
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [
+                {"index": 0, "delta": {}, "finish_reason": finish_reason}
+            ],
+        }
+        yield f"data: {json.dumps(final_payload)}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        event_source(),
+        media_type="text/event-stream",
+        headers={"X-Routed-Model": routed_model},
+    )
+
+
+async def _stream_response(
+    messages: list,
+    model_name: str,
+    requested_model: str,
+    cfg: Config,
+    extra_kwargs: dict,
+    cache: ResponseCache,
+    response_cache_key: str | None,
+) -> StreamingResponse:
     try:
         chunks, routed_model = await llm_client.stream(messages, model_name, cfg, **extra_kwargs)
     except llm_client.NoModelsAvailableError as exc:
@@ -652,6 +684,8 @@ async def _stream_response(messages: list, model_name: str, cfg: Config, extra_k
 
         finish_reason: Optional[str] = None
         stream_error: Optional[str] = None
+        content_parts: list[str] = []
+        saw_tool_call = False
         # contextlib.aclosing guarantees chunks.aclose() runs even if this
         # generator is torn down early - e.g. the client disconnects (they
         # close the tab, hit stop, or their HTTP client times out) while
@@ -679,8 +713,10 @@ async def _stream_response(messages: list, model_name: str, cfg: Config, extra_k
 
                     delta_payload: dict = {}
                     if content:
+                        content_parts.append(content)
                         delta_payload["content"] = content
                     if tool_call_deltas:
+                        saw_tool_call = True
                         delta_payload["tool_calls"] = _serialize_tool_call_deltas(tool_call_deltas)
 
                     payload = {
@@ -736,6 +772,22 @@ async def _stream_response(messages: list, model_name: str, cfg: Config, extra_k
         if stream_error:
             final_payload["error"] = {"message": stream_error, "type": "mid_stream_error"}
         yield f"data: {json.dumps(final_payload)}\n\n"
+        if response_cache_key is not None and not stream_error and not saw_tool_call:
+            cached_body = ChatCompletionResponse(
+                id=chunk_id,
+                created=created,
+                model=requested_model,
+                routed_model=routed_model,
+                choices=[
+                    ChatCompletionChoice(
+                        index=0,
+                        message=ChatMessage(role="assistant", content="".join(content_parts)),
+                        finish_reason=finish_reason or "stop",
+                    )
+                ],
+                usage=Usage(),
+            )
+            cache.set(response_cache_key, cached_body.model_dump())
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(

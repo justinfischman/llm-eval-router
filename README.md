@@ -61,8 +61,9 @@ Here is the recommended order of operations to get started:
 - **Generic runtime state** — success/failure counts, latency, token totals and
   provider cooldowns are tracked locally and used to avoid models currently
   failing or rate-limited.
-- **Safe response cache** — optional SQLite cache for plain non-streaming,
-  non-tool completions. Tool calls and streamed responses are never cached.
+- **Safe response cache** — optional SQLite cache for plain, non-tool
+  completions. Streamed responses are cached after successful completion and
+  replayed as SSE on later identical requests.
 - **Generic context budget** — optional preflight prompt-size guard that can
   reject or truncate oversized requests before they hit a provider.
 - **Automatic fallback** — configure a chain of backup models per primary
@@ -362,8 +363,10 @@ returns a 400 for oversized prompts; `truncate` keeps system messages and the
 most recent configured number of messages.
 
 The response cache is disabled by default and only applies to safe plain
-requests: non-streaming, successful completions with no caller tools. This
-avoids replaying filesystem, shell, git, or other tool side effects from cache.
+requests: successful completions with no caller tools. Streamed completions are
+cached after the upstream stream finishes cleanly, then replayed as SSE on later
+identical requests. Tool-bearing requests bypass cache to avoid replaying
+filesystem, shell, git, or other tool side effects.
 
 ## Fallback behavior
 

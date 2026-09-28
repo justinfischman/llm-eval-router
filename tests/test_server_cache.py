@@ -1,4 +1,8 @@
 from types import SimpleNamespace
+from pathlib import Path
+from typing import AsyncIterator
+
+from pytest import MonkeyPatch
 
 from fastapi.testclient import TestClient
 
@@ -7,7 +11,7 @@ from llm_eval_router.config import CacheConfig, Config, ContextConfig, ModelConf
 from llm_eval_router.server import create_app
 
 
-def _reply(content="hi"):
+def _reply(content: str = "hi") -> SimpleNamespace:
     message = SimpleNamespace(role="assistant", content=content, tool_calls=None)
     return SimpleNamespace(
         id="chatcmpl-test",
@@ -17,7 +21,36 @@ def _reply(content="hi"):
     )
 
 
-def _config(tmp_path):
+def _stream_chunk(
+    content: str | None = None,
+    finish_reason: str | None = None,
+    tool_calls: list[SimpleNamespace] | None = None,
+) -> SimpleNamespace:
+    delta = SimpleNamespace(content=content, tool_calls=tool_calls)
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)])
+
+
+class _ScriptedStream:
+    def __init__(self):
+        self.calls = 0
+
+    async def __call__(
+        self,
+        messages: list[dict[str, object]],
+        model_name: str,
+        config: Config,
+        **kwargs: object,
+    ) -> tuple[AsyncIterator[SimpleNamespace], str]:
+        self.calls += 1
+
+        async def chunks() -> AsyncIterator[SimpleNamespace]:
+            yield _stream_chunk(f"call-{self.calls} ", None)
+            yield _stream_chunk("done", "stop")
+
+        return chunks(), model_name
+
+
+def _config(tmp_path: Path) -> Config:
     return Config(
         models=[ModelConfig(name="m", provider="openai")],
         default_model="m",
@@ -25,10 +58,15 @@ def _config(tmp_path):
     )
 
 
-def test_plain_completion_uses_cache(monkeypatch, tmp_path):
+def test_plain_completion_uses_cache(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
     calls = 0
 
-    async def fake_complete(messages, model_name, config, **kwargs):
+    async def fake_complete(
+        messages: list[dict[str, object]],
+        model_name: str,
+        config: Config,
+        **kwargs: object,
+    ) -> tuple[SimpleNamespace, str]:
         nonlocal calls
         calls += 1
         return _reply(f"call-{calls}"), model_name
@@ -47,10 +85,15 @@ def test_plain_completion_uses_cache(monkeypatch, tmp_path):
     assert calls == 1
 
 
-def test_request_tools_bypass_cache(monkeypatch, tmp_path):
+def test_request_tools_bypass_cache(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
     calls = 0
 
-    async def fake_complete(messages, model_name, config, **kwargs):
+    async def fake_complete(
+        messages: list[dict[str, object]],
+        model_name: str,
+        config: Config,
+        **kwargs: object,
+    ) -> tuple[SimpleNamespace, str]:
         nonlocal calls
         calls += 1
         return _reply(f"call-{calls}"), model_name
@@ -66,8 +109,56 @@ def test_request_tools_bypass_cache(monkeypatch, tmp_path):
     assert calls == 2
 
 
-def test_context_budget_rejects_before_completion(monkeypatch, tmp_path):
-    async def fake_complete(messages, model_name, config, **kwargs):
+def test_streaming_completion_uses_cache(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    stream = _ScriptedStream()
+    monkeypatch.setattr(llm_client, "stream", stream)
+
+    payload = {
+        "model": "m",
+        "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    with TestClient(create_app(_config(tmp_path))) as client:
+        first = client.post("/v1/chat/completions", json=payload)
+        second = client.post("/v1/chat/completions", json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert '"content": "call-1 "' in first.text
+    assert '"content": "done"' in first.text
+    assert '"content": "call-1 done"' in second.text
+    assert stream.calls == 1
+
+
+def test_streaming_request_tools_bypass_cache(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    stream = _ScriptedStream()
+    monkeypatch.setattr(llm_client, "stream", stream)
+
+    tool = {"type": "function", "function": {"name": "x", "description": "x", "parameters": {}}}
+    payload = {
+        "model": "m",
+        "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [tool],
+    }
+    with TestClient(create_app(_config(tmp_path))) as client:
+        first = client.post("/v1/chat/completions", json=payload)
+        second = client.post("/v1/chat/completions", json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert '"content": "call-1 "' in first.text
+    assert '"content": "call-2 "' in second.text
+    assert stream.calls == 2
+
+
+def test_context_budget_rejects_before_completion(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    async def fake_complete(
+        messages: list[dict[str, object]],
+        model_name: str,
+        config: Config,
+        **kwargs: object,
+    ) -> tuple[SimpleNamespace, str]:
         raise AssertionError("completion should not run")
 
     monkeypatch.setattr(llm_client, "complete", fake_complete)

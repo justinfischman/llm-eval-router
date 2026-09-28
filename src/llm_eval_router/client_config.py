@@ -167,12 +167,12 @@ class ConfigDoctor:
             return Diagnostic(
                 "ok",
                 "response cache",
-                f"plain completion cache enabled with {self._config.cache.ttl_seconds}s TTL",
+                f"plain non-tool cache enabled with {self._config.cache.ttl_seconds}s TTL",
             )
         return Diagnostic(
             "warn",
             "response cache",
-            "response cache is disabled; repeated plain completions are not reused",
+            "response cache is disabled; repeated plain non-tool completions are not reused",
         )
 
     def _context_budget(self) -> Diagnostic:
