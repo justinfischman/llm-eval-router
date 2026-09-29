@@ -331,7 +331,9 @@ OpenAI-style schemas, `prompted` only injects strict JSON tool-call instructions
 and `disabled` rejects tool requests for that model. For any enabled tool mode,
 the router also normalizes strict JSON tool-call text from custom backends back
 into OpenAI `tool_calls` when the requested tool name matches a caller-supplied
-schema.
+schema. If the same tool call fails with the same client-side tool error three
+times in a row, the router returns a normal stop response instead of sending the
+loop back to the model until the rate limit is exhausted.
 
 ## Routing strategies, in more depth
 

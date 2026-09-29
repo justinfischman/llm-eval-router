@@ -239,6 +239,93 @@ def test_streaming_prompted_tool_mode_normalizes_json_tool_call(monkeypatch) -> 
     assert '"finish_reason": "tool_calls"' in response.text
 
 
+def test_repeated_failed_tool_call_returns_guard_response(monkeypatch) -> None:
+    model = _ScriptedModel(_reply("should not call model"))
+    monkeypatch.setattr(llm_client, "complete", model)
+    messages: list[dict[str, object]] = [{"role": "user", "content": "create AGENTS.md"}]
+    for index in range(3):
+        call_id = f"call_{index}"
+        messages.extend(
+            [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "skill", "arguments": '{"id":"opencode/agents"}'},
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": (
+                        '{"error":{"type":"tool.execution",'
+                        '"message":"Unable to load skill opencode/agents"},"content":[]}'
+                    ),
+                },
+            ]
+        )
+
+    with TestClient(create_app(_config())) as client:
+        response = client.post("/v1/chat/completions", json={"model": "m", "messages": messages})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["choices"][0]["finish_reason"] == "stop"
+    assert "failed 3 times" in body["choices"][0]["message"]["content"]
+    assert "Unable to load skill opencode/agents" in body["choices"][0]["message"]["content"]
+    assert model.calls == []
+
+
+def test_repeated_failed_tool_call_streams_guard_response(monkeypatch) -> None:
+    async def fake_stream(
+        messages: list[dict[str, object]],
+        model_name: str,
+        config: Config,
+        **kwargs: object,
+    ) -> tuple[AsyncIterator[SimpleNamespace], str]:
+        raise AssertionError("guard should not call stream")
+
+    monkeypatch.setattr(llm_client, "stream", fake_stream)
+    messages: list[dict[str, object]] = [{"role": "user", "content": "create AGENTS.md"}]
+    for index in range(3):
+        call_id = f"call_{index}"
+        messages.extend(
+            [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "skill", "arguments": '{"id":"opencode/agents"}'},
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": (
+                        '{"error":{"type":"tool.execution",'
+                        '"message":"Unable to load skill opencode/agents"},"content":[]}'
+                    ),
+                },
+            ]
+        )
+
+    with TestClient(create_app(_config())) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "m", "stream": True, "messages": messages},
+        )
+
+    assert response.status_code == 200
+    assert '"content": "Stopping because the tool `skill` failed 3 times' in response.text
+    assert '"finish_reason": "stop"' in response.text
+
+
 def test_accumulate_tool_call_deltas_handles_repeated_whole_arguments() -> None:
     acc: dict[int, dict[str, object]] = {}
     whole = '{"path": "apps/api-core"}'

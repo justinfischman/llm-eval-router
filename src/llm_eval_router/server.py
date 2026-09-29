@@ -480,6 +480,141 @@ def _text_tool_calls(content: object, tools: List[Dict[str, object]] | None) -> 
     return calls or None
 
 
+def _canonical_tool_arguments(arguments: object) -> str | None:
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+        except json.JSONDecodeError:
+            return arguments
+        return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+    if isinstance(arguments, dict):
+        return json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+    return None
+
+
+def _tool_call_signature(tool_call: Dict[str, object]) -> tuple[str, str] | None:
+    function = tool_call.get("function")
+    if not isinstance(function, dict):
+        return None
+    name = function.get("name")
+    arguments = _canonical_tool_arguments(function.get("arguments", ""))
+    if not isinstance(name, str) or arguments is None:
+        return None
+    return name, arguments
+
+
+def _tool_error_message(message: "ChatMessage") -> str | None:
+    if message.role != "tool" or not isinstance(message.content, str):
+        return None
+    try:
+        payload = json.loads(message.content)
+    except json.JSONDecodeError:
+        return message.content if "error" in message.content.lower() else None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        detail = error.get("message")
+        return detail if isinstance(detail, str) else json.dumps(error, separators=(",", ":"))
+    if isinstance(error, str):
+        return error
+    return None
+
+
+def _matching_tool_call(message: "ChatMessage", tool_call_id: str | None) -> Dict[str, object] | None:
+    if message.role != "assistant" or not message.tool_calls:
+        return None
+    if tool_call_id is None and len(message.tool_calls) == 1:
+        return message.tool_calls[0]
+    for tool_call in message.tool_calls:
+        if tool_call.get("id") == tool_call_id:
+            return tool_call
+    return None
+
+
+def _repeated_failed_tool_call(
+    messages: List["ChatMessage"], threshold: int = 3
+) -> tuple[str, str, str, int] | None:
+    """Find a repeated identical tool-call failure at the end of history."""
+    signature: tuple[str, str] | None = None
+    error_message: str | None = None
+    repeats = 0
+    index = len(messages) - 1
+    while index > 0:
+        tool_message = messages[index]
+        error = _tool_error_message(tool_message)
+        if error is None:
+            break
+        tool_call = _matching_tool_call(messages[index - 1], tool_message.tool_call_id)
+        if tool_call is None:
+            break
+        current_signature = _tool_call_signature(tool_call)
+        if current_signature is None:
+            break
+        if signature is None:
+            signature = current_signature
+            error_message = error
+        elif current_signature != signature or error != error_message:
+            break
+        repeats += 1
+        index -= 2
+    if signature is None or error_message is None or repeats < threshold:
+        return None
+    name, arguments = signature
+    return name, arguments, error_message, repeats
+
+
+def _tool_loop_guard_message(tool_name: str, error_message: str, repeats: int) -> str:
+    return (
+        f"Stopping because the tool `{tool_name}` failed {repeats} times with the same error: "
+        f"{error_message}. I will not retry that exact tool call again."
+    )
+
+
+def _tool_loop_guard_response(
+    *,
+    requested_model: str,
+    routed_model: str,
+    message: str,
+    prompt_tokens_estimate: int,
+    stream: bool,
+) -> JSONResponse | StreamingResponse:
+    chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
+    usage = Usage(
+        prompt_tokens=prompt_tokens_estimate,
+        completion_tokens=estimate_text_tokens(message),
+    )
+    usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
+    if stream:
+        async def event_source():
+            yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': routed_model, 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n"
+            yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': routed_model, 'choices': [{'index': 0, 'delta': {'content': message}, 'finish_reason': None}]})}\n\n"
+            yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': routed_model, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': usage.model_dump()})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            event_source(),
+            media_type="text/event-stream",
+            headers={"X-Routed-Model": routed_model},
+        )
+    body = ChatCompletionResponse(
+        id=chunk_id,
+        created=created,
+        model=requested_model,
+        routed_model=routed_model,
+        choices=[
+            ChatCompletionChoice(
+                index=0,
+                message=ChatMessage(role="assistant", content=message),
+                finish_reason="stop",
+            )
+        ],
+        usage=usage,
+    )
+    return JSONResponse(body.model_dump(), headers={"X-Routed-Model": routed_model})
+
+
 def _extra_completion_kwargs(req: "ChatCompletionRequest", tool_mode: ToolMode) -> dict:
     """Only forward fields the caller actually set, so we never send a
     stray None where litellm/the provider expects the key to be absent."""
@@ -804,6 +939,27 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             routing_text=routing_text,
             normalized_messages=messages,
         )
+        repeated_failure = _repeated_failed_tool_call(req.messages)
+        if repeated_failure is not None:
+            tool_name, _arguments, error_message, repeats = repeated_failure
+            guard_message = _tool_loop_guard_message(tool_name, error_message, repeats)
+            prompt_tokens_estimate = estimate_text_tokens(json.dumps(messages, default=str))
+            structured_event(
+                logger,
+                "tool_loop_guard.triggered",
+                requested_model=req.model,
+                stream=req.stream,
+                tool_name=tool_name,
+                repeats=repeats,
+                error=error_message,
+            )
+            return _tool_loop_guard_response(
+                requested_model=req.model or AUTO_MODEL_NAME,
+                routed_model=req.model or AUTO_MODEL_NAME,
+                message=guard_message,
+                prompt_tokens_estimate=prompt_tokens_estimate,
+                stream=req.stream,
+            )
         try:
             budgeted = budget_messages(messages, cfg)
         except ContextBudgetExceededError as exc:
