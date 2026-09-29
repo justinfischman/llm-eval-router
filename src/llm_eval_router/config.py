@@ -65,6 +65,14 @@ class Purpose(str, Enum):
     MEMORY = "memory"
 
 
+class ToolMode(str, Enum):
+    """How a model should receive caller-supplied tool schemas."""
+
+    NATIVE = "native"
+    PROMPTED = "prompted"
+    DISABLED = "disabled"
+
+
 class MCPTransport(str, Enum):
     """How to reach an MCP server."""
 
@@ -108,6 +116,14 @@ class ModelConfig(BaseModel):
             "Set False for models that error or hallucinate when handed tool schemas. "
             "This flag is authoritative; no runtime "
             "capability probing is performed."
+        ),
+    )
+    tool_mode: ToolMode = Field(
+        default=ToolMode.NATIVE,
+        description=(
+            "'native' forwards OpenAI-style tools to the provider; 'prompted' injects "
+            "tool-call instructions and normalizes matching JSON text into tool_calls; "
+            "'disabled' rejects requests that include tools."
         ),
     )
     purpose: Optional[Purpose] = Field(
@@ -163,6 +179,12 @@ class ModelConfig(BaseModel):
         if self.provider == Provider.OLLAMA:
             return f"ollama_chat/{self.name}"
         return f"{self.provider.value}/{self.name}"
+
+    def effective_tool_mode(self) -> ToolMode:
+        """Backward-compatible tool mode gate."""
+        if not self.supports_tools:
+            return ToolMode.DISABLED
+        return self.tool_mode
 
 
 class RouteConfig(BaseModel):

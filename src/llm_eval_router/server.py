@@ -38,7 +38,7 @@ import litellm
 from litellm.exceptions import APIConnectionError, MidStreamFallbackError
 
 from llm_eval_router import llm_client
-from llm_eval_router.config import Config, ModelConfig, load_config
+from llm_eval_router.config import Config, ModelConfig, ToolMode, load_config
 from llm_eval_router.context_budget import ContextBudgetExceededError, budget_messages
 from llm_eval_router.logging_config import structured_event
 from llm_eval_router.model_state import ModelStateStore
@@ -283,13 +283,86 @@ def _accumulate_tool_call_deltas(acc: Dict[int, dict], tool_call_deltas: Any) ->
                     entry["complete"] = True
 
 
-def _extra_completion_kwargs(req: "ChatCompletionRequest") -> dict:
+def _tool_names(tools: List[Dict[str, object]]) -> set[str]:
+    names: set[str] = set()
+    for tool in tools:
+        function = tool.get("function")
+        if isinstance(function, dict):
+            name = function.get("name")
+            if isinstance(name, str):
+                names.add(name)
+    return names
+
+
+def _prompted_tool_instruction(tools: List[Dict[str, object]], tool_choice: object | None) -> dict[str, object]:
+    """Tell a text-only model how to request a client-executed tool."""
+    return {
+        "role": "system",
+        "content": (
+            "When a tool is needed, respond only with JSON in this exact shape: "
+            '{"tool_calls":[{"name":"tool_name","arguments":{}}]}. '
+            "Use only the listed tool names and argument schemas. Do not execute tools. "
+            "If no tool is needed, answer normally. "
+            f"tool_choice={json.dumps(tool_choice)}\n"
+            f"tools={json.dumps(tools, separators=(',', ':'))}"
+        ),
+    }
+
+
+def _messages_for_tool_mode(
+    messages: List[dict[str, object]],
+    tools: List[Dict[str, object]] | None,
+    tool_choice: object | None,
+    tool_mode: ToolMode,
+) -> List[dict[str, object]]:
+    if tool_mode != ToolMode.PROMPTED or not tools or tool_choice == "none":
+        return messages
+    return [_prompted_tool_instruction(tools, tool_choice), *messages]
+
+
+def _prompted_tool_calls(content: object, tools: List[Dict[str, object]] | None) -> Optional[List[dict]]:
+    if not isinstance(content, str) or not tools:
+        return None
+    try:
+        payload = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    raw_calls = payload.get("tool_calls") if isinstance(payload, dict) else None
+    if raw_calls is None and isinstance(payload, dict) and isinstance(payload.get("tool_call"), dict):
+        raw_calls = [payload["tool_call"]]
+    if not isinstance(raw_calls, list):
+        return None
+    allowed = _tool_names(tools)
+    calls: List[dict] = []
+    for raw in raw_calls:
+        if not isinstance(raw, dict):
+            return None
+        name = raw.get("name")
+        arguments = raw.get("arguments", {})
+        if not isinstance(name, str) or name not in allowed:
+            return None
+        if not isinstance(arguments, dict):
+            return None
+        calls.append(
+            {
+                "id": f"call_{uuid.uuid4().hex[:12]}",
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(arguments, separators=(",", ":")),
+                },
+            }
+        )
+    return calls or None
+
+
+def _extra_completion_kwargs(req: "ChatCompletionRequest", tool_mode: ToolMode) -> dict:
     """Only forward fields the caller actually set, so we never send a
     stray None where litellm/the provider expects the key to be absent."""
     extra: dict = {}
-    if req.tools is not None:
+    if tool_mode == ToolMode.NATIVE and req.tools is not None:
         extra["tools"] = req.tools
-    if req.tool_choice is not None:
+    if tool_mode == ToolMode.NATIVE and req.tool_choice is not None:
         extra["tool_choice"] = req.tool_choice
     if req.temperature is not None:
         extra["temperature"] = req.temperature
@@ -625,8 +698,6 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 "Context budget truncated request to an estimated %d token(s).",
                 budgeted.estimated_tokens,
             )
-        extra_kwargs = _extra_completion_kwargs(req)
-
         try:
             pin_model = req.model if (req.model and req.model != AUTO_MODEL_NAME) else None
             model_name = pin_model or select_model(routing_text, cfg, prompt_tokens=budgeted.estimated_tokens)
@@ -651,7 +722,20 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             len(req.tools or []),
         )
 
-        _enforce_model_rate_limit(app, request, cfg.get_model(model_name), model_name)
+        model_cfg = cfg.get_model(model_name)
+        tool_mode = model_cfg.effective_tool_mode() if model_cfg else ToolMode.NATIVE
+        if req.tools and tool_mode == ToolMode.DISABLED:
+            raise HTTPException(400, f"Model '{model_name}' is not configured for tool use.")
+        messages = _messages_for_tool_mode(messages, req.tools, req.tool_choice, tool_mode)
+        try:
+            budgeted = budget_messages(messages, cfg)
+        except ContextBudgetExceededError as exc:
+            structured_event(logger, "context_budget.rejected", estimated_reason=str(exc), phase="tool_adapted")
+            raise HTTPException(400, str(exc)) from exc
+        messages = budgeted.messages
+        extra_kwargs = _extra_completion_kwargs(req, tool_mode)
+
+        _enforce_model_rate_limit(app, request, model_cfg, model_name)
         structured_event(logger, "rate_limit.checked", model=model_name)
 
         cache = ResponseCache(cfg)
@@ -675,6 +759,17 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             structured_event(logger, "cache.miss", key=response_cache_key, model=model_name)
 
         if req.stream:
+            if tool_mode == ToolMode.PROMPTED:
+                return await _stream_prompted_response(
+                    messages,
+                    model_name,
+                    req.model or AUTO_MODEL_NAME,
+                    cfg,
+                    extra_kwargs,
+                    req.tools,
+                    cache,
+                    response_cache_key,
+                )
             return await _stream_response(
                 messages,
                 model_name,
@@ -694,11 +789,17 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
 
         choice = response.choices[0]
         usage = getattr(response, "usage", None)
+        prompted_tool_calls = (
+            _prompted_tool_calls(choice.message.content, req.tools)
+            if tool_mode == ToolMode.PROMPTED
+            else None
+        )
         message = ChatMessage(
             role="assistant",
-            content=choice.message.content,
-            tool_calls=_serialize_tool_calls(getattr(choice.message, "tool_calls", None)),
+            content=None if prompted_tool_calls else choice.message.content,
+            tool_calls=prompted_tool_calls or _serialize_tool_calls(getattr(choice.message, "tool_calls", None)),
         )
+        finish_reason = "tool_calls" if prompted_tool_calls else choice.finish_reason
         body = ChatCompletionResponse(
             id=response.id,
             created=int(response.created) if getattr(response, "created", None) else int(time.time()),
@@ -708,7 +809,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 ChatCompletionChoice(
                     index=0,
                     message=message,
-                    finish_reason=choice.finish_reason,
+                    finish_reason=finish_reason,
                 )
             ],
             usage=Usage(
@@ -784,6 +885,61 @@ def _stream_cached_response(cached: dict[str, object]) -> StreamingResponse:
             ],
         }
         yield f"data: {json.dumps(final_payload)}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        event_source(),
+        media_type="text/event-stream",
+        headers={"X-Routed-Model": routed_model},
+    )
+
+
+async def _stream_prompted_response(
+    messages: list,
+    model_name: str,
+    requested_model: str,
+    cfg: Config,
+    extra_kwargs: dict,
+    tools: List[Dict[str, object]] | None,
+    cache: ResponseCache,
+    response_cache_key: str | None,
+) -> StreamingResponse:
+    try:
+        response, routed_model = await llm_client.complete(messages, model_name, cfg, **extra_kwargs)
+    except llm_client.NoModelsAvailableError as exc:
+        structured_event(logger, "stream.failed_to_start", level=logging.WARNING, model=model_name, error=str(exc))
+        raise HTTPException(502, str(exc)) from exc
+
+    choice = response.choices[0]
+    content = choice.message.content
+    tool_calls = _prompted_tool_calls(content, tools)
+    chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
+
+    async def event_source():
+        yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': routed_model, 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n"
+        if tool_calls:
+            yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': routed_model, 'choices': [{'index': 0, 'delta': {'tool_calls': tool_calls}, 'finish_reason': None}]})}\n\n"
+        elif isinstance(content, str) and content:
+            yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': routed_model, 'choices': [{'index': 0, 'delta': {'content': content}, 'finish_reason': None}]})}\n\n"
+        finish_reason = "tool_calls" if tool_calls else choice.finish_reason or "stop"
+        yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': routed_model, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish_reason}]})}\n\n"
+        if response_cache_key is not None and not tool_calls and isinstance(content, str):
+            cached_body = ChatCompletionResponse(
+                id=chunk_id,
+                created=created,
+                model=requested_model,
+                routed_model=routed_model,
+                choices=[
+                    ChatCompletionChoice(
+                        index=0,
+                        message=ChatMessage(role="assistant", content=content),
+                        finish_reason=finish_reason,
+                    )
+                ],
+                usage=Usage(),
+            )
+            cache.set(response_cache_key, cached_body.model_dump())
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(

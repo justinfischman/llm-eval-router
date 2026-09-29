@@ -244,6 +244,7 @@ models:
     api_base: null
     tier: standard
     supports_tools: true
+    tool_mode: native          # native | prompted | disabled
     purpose: null
     escalation_tier: null
     extra_params: {}
@@ -324,7 +325,11 @@ llm-eval-router mcp export --style stdio-proxy
 ```
 
 The router does not expose `/mcp` or execute tools. `mcp export` emits the
-configured upstream MCP servers so the client can own tool execution.
+configured upstream MCP servers so the client can own tool execution. Per-model
+`tool_mode` controls how caller-supplied tools reach a model: `native` forwards
+OpenAI-style schemas, `prompted` injects strict JSON tool-call instructions and
+normalizes matching text back into `tool_calls`, and `disabled` rejects tool
+requests for that model.
 
 ## Routing strategies, in more depth
 

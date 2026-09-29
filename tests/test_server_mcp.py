@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from llm_eval_router import llm_client
-from llm_eval_router.config import Config, MCPConfig, MCPServerConfig, MCPTransport, ModelConfig
+from llm_eval_router.config import Config, MCPConfig, MCPServerConfig, MCPTransport, ModelConfig, ToolMode
 from llm_eval_router.server import _accumulate_tool_call_deltas, create_app
 
 PROBE = str(Path(__file__).parent / "mcp_probe_server.py")
@@ -115,6 +115,66 @@ def test_tools_call_endpoint_is_not_available_on_the_router() -> None:
         response = client.post("/v1/tools/call", json={"name": "probe.add"})
 
     assert response.status_code == 404
+
+
+def test_prompted_tool_mode_normalizes_json_tool_call(monkeypatch) -> None:
+    model = _ScriptedModel(_reply('{"tool_calls":[{"name":"client_tool","arguments":{"x":1}}]}'))
+    monkeypatch.setattr(llm_client, "complete", model)
+    cfg = Config(
+        models=[ModelConfig(name="m", provider="ollama", tool_mode=ToolMode.PROMPTED)],
+        default_model="m",
+    )
+    caller_tool = {
+        "type": "function",
+        "function": {"name": "client_tool", "parameters": {"type": "object"}},
+    }
+
+    with TestClient(create_app(cfg)) as client:
+        response = _completion(client, tools=[caller_tool])
+
+    body = response.json()
+    assert body["choices"][0]["finish_reason"] == "tool_calls"
+    returned = body["choices"][0]["message"]["tool_calls"][0]
+    assert returned["function"]["name"] == "client_tool"
+    assert returned["function"]["arguments"] == '{"x":1}'
+    assert "tools" not in model.calls[0]["kwargs"]
+    assert model.calls[0]["messages"][0]["role"] == "system"
+
+
+def test_disabled_tool_mode_rejects_tool_requests() -> None:
+    cfg = Config(
+        models=[ModelConfig(name="m", provider="ollama", tool_mode=ToolMode.DISABLED)],
+        default_model="m",
+    )
+    caller_tool = {
+        "type": "function",
+        "function": {"name": "client_tool", "parameters": {"type": "object"}},
+    }
+
+    with TestClient(create_app(cfg)) as client:
+        response = _completion(client, tools=[caller_tool])
+
+    assert response.status_code == 400
+
+
+def test_streaming_prompted_tool_mode_normalizes_json_tool_call(monkeypatch) -> None:
+    model = _ScriptedModel(_reply('{"tool_calls":[{"name":"client_tool","arguments":{"x":1}}]}'))
+    monkeypatch.setattr(llm_client, "complete", model)
+    cfg = Config(
+        models=[ModelConfig(name="m", provider="ollama", tool_mode=ToolMode.PROMPTED)],
+        default_model="m",
+    )
+    caller_tool = {
+        "type": "function",
+        "function": {"name": "client_tool", "parameters": {"type": "object"}},
+    }
+
+    with TestClient(create_app(cfg)) as client:
+        response = _completion(client, stream=True, tools=[caller_tool])
+
+    assert response.status_code == 200
+    assert '"tool_calls":' in response.text
+    assert '"finish_reason": "tool_calls"' in response.text
 
 
 def test_accumulate_tool_call_deltas_handles_repeated_whole_arguments() -> None:
