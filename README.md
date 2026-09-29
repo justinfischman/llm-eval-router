@@ -61,8 +61,9 @@ Here is the recommended order of operations to get started:
 - **Generic runtime state** — success/failure counts, latency, token totals and
   provider cooldowns are tracked locally and used to avoid models currently
   failing or rate-limited.
-- **Safe response cache** — optional SQLite cache for plain, non-tool
-  completions. Streamed responses are cached after successful completion and
+- **Safe response cache** — optional SQLite cache for completed assistant text
+  responses, including follow-up turns that contain client-executed tool
+  results. Streamed responses are cached after successful completion and
   replayed as SSE on later identical requests.
 - **Generic context budget** — optional preflight prompt-size guard that can
   reject or truncate oversized requests before they hit a provider.
@@ -234,6 +235,7 @@ server:
   default_rate_limit_per_minute: 20
   log_level: INFO
   log_file: null
+  event_log_file: null
 models:
   - name: gpt4o-mini
     provider: openai
@@ -362,11 +364,13 @@ estimates prompt size before provider calls. `overflow_strategy: reject`
 returns a 400 for oversized prompts; `truncate` keeps system messages and the
 most recent configured number of messages.
 
-The response cache is disabled by default and only applies to safe plain
-requests: successful completions with no caller tools. Streamed completions are
-cached after the upstream stream finishes cleanly, then replayed as SSE on later
-identical requests. Tool-bearing requests bypass cache to avoid replaying
-filesystem, shell, git, or other tool side effects.
+The response cache is disabled by default and only stores safe completed text
+responses. Requests may include caller tools and prior tool-result messages;
+the full normalized message history and tool definitions are part of the cache
+key. Responses that ask the client to execute a tool are not cached, avoiding
+replay of filesystem, shell, git, or other tool side effects. Streamed
+completions are cached after the upstream stream finishes cleanly, then
+replayed as SSE on later identical requests.
 
 ## Fallback behavior
 
@@ -432,11 +436,23 @@ actually used is reported in the `X-Routed-Model` response header).
 
 ## Logging
 
-Every `serve` run and every CLI command writes to a rotating log file at
-`~/.llm-eval-router/router.log` (10MB x 5 backups) in addition to the
-console, specifically so a lost or garbled terminal capture — a wedged
-shell, a client whose shell integration drops output — never loses the
-only copy of what actually happened server-side.
+Every `serve` run and every CLI command writes to a rotating human-readable
+log file at `~/.llm-eval-router/router.log` (10MB x 5 backups) in addition
+to the console, specifically so a lost or garbled terminal capture — a
+wedged shell, a client whose shell integration drops output — never loses
+the only copy of what actually happened server-side.
+
+The same logging pipeline also writes a rotating structured JSONL event log
+at `~/.llm-eval-router/router-events.jsonl`. Each line is a standalone JSON
+object with `ts`, `level`, `logger`, `request_id`, `message`, and, for
+workflow events, `event` plus structured `data`. This is the log to parse
+with `jq`, import into SQLite, or feed into external debugging tools. It
+records request workflows across all HTTP endpoints, not just completions,
+and includes completion request/response payloads, normalized messages,
+routing text, route/model scores, cache decisions, provider attempts,
+fallback decisions, stream outcomes, validation failures, and token usage
+correlation ids. Treat it as sensitive: prompts and model outputs may be
+present by design.
 
 Each HTTP request gets a short id (also returned as the `X-Request-Id`
 response header), and that id is stamped onto every log line the request
@@ -463,7 +479,8 @@ The console level above controls what you see scroll by; the log *file*
 always captures DEBUG regardless, so turning up verbosity after the fact
 never loses anything that already happened. `server.log_file` in
 `config.yaml` overrides where the file is written if you want it
-somewhere other than `~/.llm-eval-router/router.log`.
+somewhere other than `~/.llm-eval-router/router.log`; `server.event_log_file`
+does the same for the JSONL event log.
 
 ## Development
 

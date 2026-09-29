@@ -4,6 +4,7 @@ back (the whole point of having one alongside the console handler).
 """
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
@@ -33,13 +34,15 @@ def _reset_logging_state():
 
 def test_configure_logging_creates_console_and_file_handlers(tmp_path):
     log_file = tmp_path / "router.log"
-    configure_logging(level="INFO", log_file=log_file)
+    event_log_file = tmp_path / "router-events.jsonl"
+    configure_logging(level="INFO", log_file=log_file, event_log_file=event_log_file)
 
     root = logging.getLogger()
     kinds = {type(h).__name__ for h in root.handlers}
     assert "StreamHandler" in kinds
     assert "RotatingFileHandler" in kinds
     assert log_file.exists()
+    assert event_log_file.exists()
 
 
 def test_configure_logging_is_idempotent_by_default(tmp_path):
@@ -69,7 +72,7 @@ def test_configure_logging_force_reconfigures(tmp_path):
     root = logging.getLogger()
     kinds = [type(h).__name__ for h in root.handlers]
     assert kinds.count("StreamHandler") == 1
-    assert kinds.count("RotatingFileHandler") == 1
+    assert kinds.count("RotatingFileHandler") == 2
 
     logger = logging.getLogger("llm_eval_router.test")
     logger.debug("should land in b.log, not a.log")
@@ -102,6 +105,24 @@ def test_console_handler_respects_requested_level_file_handler_always_debug(tmp_
         if hasattr(h, "flush"):
             h.flush()
     assert "info line" in log_file.read_text()
+
+
+def test_event_log_writes_parseable_json_lines(tmp_path):
+    log_file = tmp_path / "router.log"
+    event_log_file = tmp_path / "router-events.jsonl"
+    configure_logging(level="INFO", log_file=log_file, event_log_file=event_log_file)
+
+    logger = logging.getLogger("llm_eval_router.test")
+    with request_context.bind("req-json"):
+        logging_config.structured_event(logger, "test.event", answer=42)
+    for handler in logging.getLogger().handlers:
+        if hasattr(handler, "flush"):
+            handler.flush()
+
+    records = [json.loads(line) for line in event_log_file.read_text().splitlines()]
+    assert records[-1]["request_id"] == "req-json"
+    assert records[-1]["event"] == "test.event"
+    assert records[-1]["data"]["answer"] == 42
 
 
 def test_env_var_sets_level_when_no_explicit_level(tmp_path, monkeypatch):

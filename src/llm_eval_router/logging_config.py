@@ -26,6 +26,7 @@ child loggers propagate up to root unless something explicitly stops them.
 """
 from __future__ import annotations
 
+import json
 import logging
 import logging.handlers
 import os
@@ -36,6 +37,7 @@ from llm_eval_router.config import CONFIG_DIR
 from llm_eval_router.request_context import RequestIdFilter
 
 DEFAULT_LOG_FILE = CONFIG_DIR / "router.log"
+DEFAULT_EVENT_LOG_FILE = CONFIG_DIR / "router-events.jsonl"
 
 _CONSOLE_FORMAT = "%(asctime)s %(levelname)-7s [%(request_id)s] %(name)s: %(message)s"
 _FILE_FORMAT = "%(asctime)s %(levelname)-7s [%(request_id)s] %(name)s: %(message)s"
@@ -45,6 +47,38 @@ _FILE_FORMAT = "%(asctime)s %(levelname)-7s [%(request_id)s] %(name)s: %(message
 # repeatedly — see the comment on litellm.callbacks in server.py for why
 # that already has to be idempotent).
 _configured = False
+
+
+class JsonLinesFormatter(logging.Formatter):
+    """Machine-readable one-record-per-line formatter for every log event."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        entry: dict[str, object] = {
+            "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
+            "level": record.levelname,
+            "logger": record.name,
+            "request_id": getattr(record, "request_id", "-"),
+            "message": record.getMessage(),
+        }
+        event = getattr(record, "event_name", None)
+        if isinstance(event, str):
+            entry["event"] = event
+        fields = getattr(record, "event_fields", None)
+        if isinstance(fields, dict):
+            entry["data"] = fields
+        if record.exc_info:
+            entry["exception"] = self.formatException(record.exc_info)
+        return json.dumps(entry, sort_keys=True, default=str)
+
+
+def structured_event(
+    logger: logging.Logger,
+    event: str,
+    level: int = logging.INFO,
+    **fields: object,
+) -> None:
+    """Emit a parseable event record while still flowing through logging."""
+    logger.log(level, event, extra={"event_name": event, "event_fields": fields})
 
 
 def _resolve_level(level: Optional[str]) -> int:
@@ -66,6 +100,7 @@ def _resolve_level(level: Optional[str]) -> int:
 def configure_logging(
     level: Optional[str] = None,
     log_file: Optional[Path] = None,
+    event_log_file: Optional[Path] = None,
     force: bool = False,
 ) -> Path:
     """Attach console + rotating-file handlers to the root logger.
@@ -80,7 +115,9 @@ def configure_logging(
 
     resolved_level = _resolve_level(level)
     resolved_file = log_file or DEFAULT_LOG_FILE
+    resolved_event_file = event_log_file or DEFAULT_EVENT_LOG_FILE
     resolved_file.parent.mkdir(parents=True, exist_ok=True)
+    resolved_event_file.parent.mkdir(parents=True, exist_ok=True)
 
     root = logging.getLogger()
     if force:
@@ -104,6 +141,14 @@ def configure_logging(
     file_handler.setFormatter(logging.Formatter(_FILE_FORMAT))
     file_handler.addFilter(request_filter)
     root.addHandler(file_handler)
+
+    event_handler = logging.handlers.RotatingFileHandler(
+        resolved_event_file, maxBytes=10 * 1024 * 1024, backupCount=5
+    )
+    event_handler.setLevel(logging.DEBUG)
+    event_handler.setFormatter(JsonLinesFormatter())
+    event_handler.addFilter(request_filter)
+    root.addHandler(event_handler)
 
     # Noisy third-party loggers at DEBUG would otherwise flood the file
     # handler (which is always DEBUG) even when the console stays at INFO.

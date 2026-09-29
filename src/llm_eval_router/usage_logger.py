@@ -20,6 +20,7 @@ from typing import Any, Optional
 from litellm.integrations.custom_logger import CustomLogger
 
 from llm_eval_router.config import CONFIG_DIR
+from llm_eval_router.request_context import current_id
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class TokenUsageLogger(CustomLogger):
 
         entry = {
             "ts": time.time(),
+            "request_id": current_id(),
             # The exact litellm model string used for the call (e.g.
             # 'ollama_chat/llama3'), not our friendly ModelConfig.name.
             "model": kwargs.get("model"),
@@ -61,7 +63,7 @@ class TokenUsageLogger(CustomLogger):
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
             with open(self.log_file, "a") as f:
                 f.write(json.dumps(entry) + "\n")
-        except OSError as exc:  # noqa: BLE001 - never fail the request over logging
+        except OSError as exc:
             logger.warning("Failed to write token usage log entry: %s", exc)
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:

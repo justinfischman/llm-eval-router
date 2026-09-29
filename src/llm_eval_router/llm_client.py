@@ -16,6 +16,7 @@ import litellm
 from litellm.exceptions import RateLimitError
 
 from llm_eval_router.config import Config, FallbackConfig, ModelConfig
+from llm_eval_router.logging_config import structured_event
 from llm_eval_router.model_state import ModelStateStore
 from llm_eval_router.security import resolve_api_key
 
@@ -110,32 +111,73 @@ async def complete(
     for candidate_name in chain:
         model = config.get_model(candidate_name)
         if model is None:
+            structured_event(logger, "llm.candidate_skipped", candidate=candidate_name, reason="missing_config")
             continue
         if not model.enabled:
+            structured_event(logger, "llm.candidate_skipped", candidate=candidate_name, reason="disabled")
             logger.info("Skipping disabled model '%s'.", candidate_name)
             continue
         if config.smart_routing.enabled and not state.available(candidate_name):
+            structured_event(logger, "llm.candidate_skipped", candidate=candidate_name, reason="cooldown")
             logger.info("Skipping '%s' because it is cooling down.", candidate_name)
             continue
         try:
             started = time.monotonic()
+            structured_event(
+                logger,
+                "llm.attempt_start",
+                requested_model=model_name,
+                candidate=candidate_name,
+                litellm_model=model.litellm_id(),
+                stream=False,
+                message_count=len(prompt_messages),
+                extra_keys=sorted(extra_kwargs),
+            )
             response = await _call_one(model, prompt_messages, **extra_kwargs)
             usage = getattr(response, "usage", None)
+            latency_ms = (time.monotonic() - started) * 1000
             state.record_success(
                 candidate_name,
-                (time.monotonic() - started) * 1000,
+                latency_ms,
                 getattr(usage, "total_tokens", 0) or 0,
                 getattr(usage, "prompt_tokens", 0) or 0,
                 getattr(usage, "completion_tokens", 0) or 0,
+            )
+            structured_event(
+                logger,
+                "llm.attempt_success",
+                requested_model=model_name,
+                candidate=candidate_name,
+                stream=False,
+                latency_ms=latency_ms,
+                usage={
+                    "prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
+                    "completion_tokens": getattr(usage, "completion_tokens", 0) or 0,
+                    "total_tokens": getattr(usage, "total_tokens", 0) or 0,
+                },
             )
             return response, candidate_name
         except Exception as exc:  # noqa: BLE001 - inspected via _should_fallback below
             last_error = exc
             if config.smart_routing.enabled:
                 state.record_failure(candidate_name, exc)
-            if not _should_fallback(exc, fallback):
-                raise
+            should_fallback = _should_fallback(exc, fallback)
             next_candidate = chain[chain.index(candidate_name) + 1] if candidate_name != chain[-1] else None
+            structured_event(
+                logger,
+                "llm.attempt_failure",
+                level=logging.WARNING,
+                requested_model=model_name,
+                candidate=candidate_name,
+                stream=False,
+                error_type=type(exc).__name__,
+                error=str(exc),
+                status_code=getattr(exc, "status_code", None),
+                fallback=should_fallback,
+                next_candidate=next_candidate if should_fallback else None,
+            )
+            if not should_fallback:
+                raise
             if next_candidate:
                 logger.warning("'%s' failed (%s); falling back to '%s'.", candidate_name, exc, next_candidate)
             continue
@@ -185,16 +227,29 @@ async def stream(
     for candidate_name in chain:
         model = config.get_model(candidate_name)
         if model is None:
+            structured_event(logger, "llm.candidate_skipped", candidate=candidate_name, reason="missing_config", stream=True)
             continue
         if not model.enabled:
+            structured_event(logger, "llm.candidate_skipped", candidate=candidate_name, reason="disabled", stream=True)
             logger.info("Skipping disabled model '%s'.", candidate_name)
             continue
         if config.smart_routing.enabled and not state.available(candidate_name):
+            structured_event(logger, "llm.candidate_skipped", candidate=candidate_name, reason="cooldown", stream=True)
             logger.info("Skipping '%s' because it is cooling down.", candidate_name)
             continue
         try:
             started = time.monotonic()
             merged = {**model.extra_params, **extra_kwargs}
+            structured_event(
+                logger,
+                "llm.attempt_start",
+                requested_model=model_name,
+                candidate=candidate_name,
+                litellm_model=model.litellm_id(),
+                stream=True,
+                message_count=len(prompt_messages),
+                extra_keys=sorted(merged),
+            )
             response = await litellm.acompletion(
                 model=model.litellm_id(),
                 messages=prompt_messages,
@@ -207,14 +262,40 @@ async def stream(
         except StopAsyncIteration:
             # Connected but produced an empty stream - not usable, try the next.
             last_error = RuntimeError(f"'{candidate_name}' returned an empty stream.")
+            structured_event(
+                logger,
+                "llm.attempt_failure",
+                level=logging.WARNING,
+                requested_model=model_name,
+                candidate=candidate_name,
+                stream=True,
+                error_type=type(last_error).__name__,
+                error=str(last_error),
+                fallback=True,
+                next_candidate=chain[chain.index(candidate_name) + 1] if candidate_name != chain[-1] else None,
+            )
             continue
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             if config.smart_routing.enabled:
                 state.record_failure(candidate_name, exc)
-            if not _should_fallback(exc, fallback):
-                raise
+            should_fallback = _should_fallback(exc, fallback)
             next_candidate = chain[chain.index(candidate_name) + 1] if candidate_name != chain[-1] else None
+            structured_event(
+                logger,
+                "llm.attempt_failure",
+                level=logging.WARNING,
+                requested_model=model_name,
+                candidate=candidate_name,
+                stream=True,
+                error_type=type(exc).__name__,
+                error=str(exc),
+                status_code=getattr(exc, "status_code", None),
+                fallback=should_fallback,
+                next_candidate=next_candidate if should_fallback else None,
+            )
+            if not should_fallback:
+                raise
             if next_candidate:
                 logger.warning(
                     "'%s' failed to start a stream (%s); falling back to '%s'.",
@@ -223,7 +304,16 @@ async def stream(
                     next_candidate,
                 )
             continue
-        state.record_success(candidate_name, (time.monotonic() - started) * 1000, 0)
+        latency_ms = (time.monotonic() - started) * 1000
+        state.record_success(candidate_name, latency_ms, 0)
+        structured_event(
+            logger,
+            "llm.attempt_success",
+            requested_model=model_name,
+            candidate=candidate_name,
+            stream=True,
+            latency_ms=latency_ms,
+        )
         return _prepend(first_chunk, response), candidate_name
 
     raise NoModelsAvailableError(

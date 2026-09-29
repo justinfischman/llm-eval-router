@@ -803,6 +803,12 @@ def config_server(
     clear_log_file: bool = typer.Option(
         False, "--clear-log-file", help="Use the default log file path again."
     ),
+    event_log_file: Optional[str] = typer.Option(
+        None, "--event-log-file", help="Path to the rotating JSONL event log file."
+    ),
+    clear_event_log_file: bool = typer.Option(
+        False, "--clear-event-log-file", help="Use the default JSONL event log path again."
+    ),
 ) -> None:
     """Show or update HTTP server settings used by `llm-eval-router serve`."""
     cfg = load_config()
@@ -813,6 +819,8 @@ def config_server(
         and log_level is None
         and log_file is None
         and not clear_log_file
+        and event_log_file is None
+        and not clear_event_log_file
     ):
         table = Table(title="Server settings")
         table.add_column("Field")
@@ -822,11 +830,15 @@ def config_server(
         table.add_row("default_rate_limit_per_minute", str(cfg.server.default_rate_limit_per_minute))
         table.add_row("log_level", cfg.server.log_level)
         table.add_row("log_file", _format_optional(cfg.server.log_file))
+        table.add_row("event_log_file", _format_optional(cfg.server.event_log_file))
         console.print(table)
         raise typer.Exit()
 
     if clear_log_file and log_file is not None:
         console.print("[bold red]--log-file and --clear-log-file are mutually exclusive.[/bold red]")
+        raise typer.Exit(1)
+    if clear_event_log_file and event_log_file is not None:
+        console.print("[bold red]--event-log-file and --clear-event-log-file are mutually exclusive.[/bold red]")
         raise typer.Exit(1)
     if log_level is not None:
         normalized = log_level.upper()
@@ -844,6 +856,10 @@ def config_server(
         cfg.server.log_file = None
     elif log_file is not None:
         cfg.server.log_file = log_file
+    if clear_event_log_file:
+        cfg.server.event_log_file = None
+    elif event_log_file is not None:
+        cfg.server.event_log_file = event_log_file
 
     _save_config_checked(cfg)
     console.print("[bold green]Server settings updated.[/bold green]")

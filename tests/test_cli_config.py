@@ -64,6 +64,8 @@ def test_config_server_and_encoder_commands_update_yaml(
             "debug",
             "--log-file",
             str(tmp_path / "router.log"),
+            "--event-log-file",
+            str(tmp_path / "router-events.jsonl"),
         ],
     )
     assert server_result.exit_code == 0, server_result.output
@@ -80,6 +82,7 @@ def test_config_server_and_encoder_commands_update_yaml(
     assert cfg.server.default_rate_limit_per_minute == 60
     assert cfg.server.log_level == "DEBUG"
     assert cfg.server.log_file == str(tmp_path / "router.log")
+    assert cfg.server.event_log_file == str(tmp_path / "router-events.jsonl")
     assert cfg.encoder == "sentence-transformers/test-encoder"
 
 

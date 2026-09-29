@@ -21,6 +21,14 @@ def _reply(content: str = "hi") -> SimpleNamespace:
     )
 
 
+def _tool_call(name: str = "x", arguments: str = "{}") -> SimpleNamespace:
+    return SimpleNamespace(
+        id="call_1",
+        type="function",
+        function=SimpleNamespace(name=name, arguments=arguments),
+    )
+
+
 def _stream_chunk(
     content: str | None = None,
     finish_reason: str | None = None,
@@ -31,8 +39,9 @@ def _stream_chunk(
 
 
 class _ScriptedStream:
-    def __init__(self):
+    def __init__(self, *, tool_calls: list[SimpleNamespace] | None = None):
         self.calls = 0
+        self._tool_calls = tool_calls
 
     async def __call__(
         self,
@@ -44,6 +53,9 @@ class _ScriptedStream:
         self.calls += 1
 
         async def chunks() -> AsyncIterator[SimpleNamespace]:
+            if self._tool_calls is not None:
+                yield _stream_chunk(tool_calls=self._tool_calls, finish_reason="tool_calls")
+                return
             yield _stream_chunk(f"call-{self.calls} ", None)
             yield _stream_chunk("done", "stop")
 
@@ -85,7 +97,7 @@ def test_plain_completion_uses_cache(monkeypatch: MonkeyPatch, tmp_path: Path) -
     assert calls == 1
 
 
-def test_request_tools_bypass_cache(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+def test_tool_call_response_is_not_cached(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
     calls = 0
 
     async def fake_complete(
@@ -96,7 +108,13 @@ def test_request_tools_bypass_cache(monkeypatch: MonkeyPatch, tmp_path: Path) ->
     ) -> tuple[SimpleNamespace, str]:
         nonlocal calls
         calls += 1
-        return _reply(f"call-{calls}"), model_name
+        message = SimpleNamespace(role="assistant", content=None, tool_calls=[_tool_call()])
+        return SimpleNamespace(
+            id=f"chatcmpl-test-{calls}",
+            created=1700000000,
+            choices=[SimpleNamespace(message=message, finish_reason="tool_calls")],
+            usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        ), model_name
 
     monkeypatch.setattr(llm_client, "complete", fake_complete)
 
@@ -107,6 +125,52 @@ def test_request_tools_bypass_cache(monkeypatch: MonkeyPatch, tmp_path: Path) ->
         assert client.post("/v1/chat/completions", json=payload).status_code == 200
 
     assert calls == 2
+
+
+def test_tool_result_completion_uses_cache(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    calls = 0
+
+    async def fake_complete(
+        messages: list[dict[str, object]],
+        model_name: str,
+        config: Config,
+        **kwargs: object,
+    ) -> tuple[SimpleNamespace, str]:
+        nonlocal calls
+        calls += 1
+        return _reply(f"answer-from-tool-result-{calls}"), model_name
+
+    monkeypatch.setattr(llm_client, "complete", fake_complete)
+
+    tool = {"type": "function", "function": {"name": "x", "description": "x", "parameters": {}}}
+    payload = {
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "run x"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "x", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "result"},
+        ],
+        "tools": [tool],
+    }
+    with TestClient(create_app(_config(tmp_path))) as client:
+        first = client.post("/v1/chat/completions", json=payload)
+        second = client.post("/v1/chat/completions", json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()["choices"][0]["message"]["content"] == "answer-from-tool-result-1"
+    assert second.json()["choices"][0]["message"]["content"] == "answer-from-tool-result-1"
+    assert calls == 1
 
 
 def test_streaming_completion_uses_cache(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
@@ -130,8 +194,8 @@ def test_streaming_completion_uses_cache(monkeypatch: MonkeyPatch, tmp_path: Pat
     assert stream.calls == 1
 
 
-def test_streaming_request_tools_bypass_cache(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
-    stream = _ScriptedStream()
+def test_streaming_tool_call_response_is_not_cached(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    stream = _ScriptedStream(tool_calls=[_tool_call()])
     monkeypatch.setattr(llm_client, "stream", stream)
 
     tool = {"type": "function", "function": {"name": "x", "description": "x", "parameters": {}}}
@@ -147,9 +211,45 @@ def test_streaming_request_tools_bypass_cache(monkeypatch: MonkeyPatch, tmp_path
 
     assert first.status_code == 200
     assert second.status_code == 200
-    assert '"content": "call-1 "' in first.text
-    assert '"content": "call-2 "' in second.text
+    assert '"tool_calls":' in first.text
+    assert '"tool_calls":' in second.text
     assert stream.calls == 2
+
+
+def test_streaming_tool_result_completion_uses_cache(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    stream = _ScriptedStream()
+    monkeypatch.setattr(llm_client, "stream", stream)
+
+    tool = {"type": "function", "function": {"name": "x", "description": "x", "parameters": {}}}
+    payload = {
+        "model": "m",
+        "stream": True,
+        "messages": [
+            {"role": "user", "content": "run x"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "x", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "result"},
+        ],
+        "tools": [tool],
+    }
+    with TestClient(create_app(_config(tmp_path))) as client:
+        first = client.post("/v1/chat/completions", json=payload)
+        second = client.post("/v1/chat/completions", json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert '"content": "call-1 "' in first.text
+    assert '"content": "call-1 done"' in second.text
+    assert stream.calls == 1
 
 
 def test_context_budget_rejects_before_completion(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:

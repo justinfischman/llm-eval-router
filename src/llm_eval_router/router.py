@@ -32,6 +32,7 @@ from functools import lru_cache
 from typing import Optional, Tuple
 
 from llm_eval_router.config import Config, ModelConfig, Purpose, RoutingStrategy
+from llm_eval_router.logging_config import structured_event
 from llm_eval_router.model_state import ModelStateStore
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,12 @@ def select_model(
         model_name = _usable_or_best(matched_model or config.default_model, config, prompt_tokens)
     elif strategy == RoutingStrategy.HYBRID:
         matches = _route_matches(prompt, config)
+        structured_event(
+            logger,
+            "routing.route_matches",
+            strategy=strategy.value,
+            matches=[match.__dict__ for match in matches],
+        )
         model_name = _hybrid_model(config, matches, prompt_tokens)
         route_name = ", ".join(match.name for match in matches) or None
     elif strategy == RoutingStrategy.SCORED:
@@ -97,6 +104,14 @@ def select_model(
                 model_name,
             )
 
+    structured_event(
+        logger,
+        "routing.selected",
+        strategy=strategy.value,
+        selected_model=model_name,
+        route_name=route_name,
+        prompt_tokens=prompt_tokens,
+    )
     return model_name
 
 
@@ -126,11 +141,20 @@ def _best_model(
         and _model_is_eligible(model, config, prompt_tokens)
     ]
     if not models:
+        structured_event(logger, "routing.model_scores", candidates=[], selected_model=None)
         return None
     store = ModelStateStore(config)
-    ranked = sorted(models, key=store.score, reverse=True)
-    if ranked and store.score(ranked[0]) != float("-inf"):
-        return ranked[0].name
+    scored = [(store.score(model), model.name) for model in models]
+    ranked = sorted(scored, reverse=True)
+    selected = ranked[0][1] if ranked and ranked[0][0] != float("-inf") else None
+    structured_event(
+        logger,
+        "routing.model_scores",
+        candidates=[{"model": name, "score": score} for score, name in ranked],
+        selected_model=selected,
+    )
+    if selected is not None:
+        return selected
     return None
 
 
@@ -170,8 +194,17 @@ def _best_route_match(
             continue
         scored.append((match.score * 2.0 + model_score, match.model))
     if not scored:
+        structured_event(logger, "routing.route_scores", candidates=[], selected_model=None)
         return None
-    return max(scored, key=lambda item: item[0])[1]
+    ranked = sorted(scored, reverse=True)
+    selected = ranked[0][1]
+    structured_event(
+        logger,
+        "routing.route_scores",
+        candidates=[{"model": model, "score": score} for score, model in ranked],
+        selected_model=selected,
+    )
+    return selected
 
 
 def _model_is_eligible(

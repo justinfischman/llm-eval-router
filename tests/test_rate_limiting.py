@@ -14,7 +14,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from llm_eval_router import llm_client
-from llm_eval_router.config import Config, FallbackConfig, ModelConfig, ServerConfig
+from llm_eval_router.config import (
+    Config,
+    FallbackConfig,
+    ModelConfig,
+    ServerConfig,
+    SmartRoutingConfig,
+)
 from llm_eval_router.server import create_app
 from llm_eval_router.usage_logger import TokenUsageLogger
 
@@ -97,7 +103,7 @@ def test_model_rate_limit_overrides_the_default(monkeypatch):
 
 
 # -- llm_client.stream(): fast fallback on first-chunk failure -------------
-def test_stream_falls_back_before_any_content_reaches_the_caller(monkeypatch):
+def test_stream_falls_back_before_any_content_reaches_the_caller(monkeypatch, tmp_path):
     calls = []
 
     class _FakeRateLimit(Exception):
@@ -124,6 +130,7 @@ def test_stream_falls_back_before_any_content_reaches_the_caller(monkeypatch):
         ],
         default_model="primary",
         fallbacks=[FallbackConfig(model="primary", fallback_models=["backup"])],
+        smart_routing=SmartRoutingConfig(state_file=str(tmp_path / "state.json")),
     )
 
     async def scenario():
@@ -136,7 +143,7 @@ def test_stream_falls_back_before_any_content_reaches_the_caller(monkeypatch):
     assert calls == ["openai/primary", "openai/backup"]
 
 
-def test_stream_raises_immediately_on_a_non_retryable_error(monkeypatch):
+def test_stream_raises_immediately_on_a_non_retryable_error(monkeypatch, tmp_path):
     class _FakeAuthError(Exception):
         status_code = 401
 
@@ -144,7 +151,11 @@ def test_stream_raises_immediately_on_a_non_retryable_error(monkeypatch):
         raise _FakeAuthError("bad key")
 
     monkeypatch.setattr(llm_client.litellm, "acompletion", fake_acompletion)
-    cfg = Config(models=[ModelConfig(name="m", provider="openai")], default_model="m")
+    cfg = Config(
+        models=[ModelConfig(name="m", provider="openai")],
+        default_model="m",
+        smart_routing=SmartRoutingConfig(state_file=str(tmp_path / "state.json")),
+    )
 
     async def scenario():
         with pytest.raises(_FakeAuthError):
@@ -190,6 +201,7 @@ def test_token_usage_logger_appends_a_json_line(tmp_path):
     entry = json.loads(lines[0])
     assert entry == {
         "ts": pytest.approx(entry["ts"]),
+        "request_id": "-",
         "model": "openai/gpt-4",
         "prompt_tokens": 10,
         "completion_tokens": 5,

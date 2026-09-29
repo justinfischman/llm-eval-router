@@ -418,6 +418,13 @@ class ServerConfig(BaseModel):
             "if unset."
         ),
     )
+    event_log_file: Optional[str] = Field(
+        default=None,
+        description=(
+            "Path to the rotating JSONL event log. Defaults to "
+            "~/.llm-eval-router/router-events.jsonl if unset."
+        ),
+    )
 
 
 class SmartRoutingConfig(BaseModel):
@@ -436,7 +443,7 @@ class SmartRoutingConfig(BaseModel):
 
 
 class CacheConfig(BaseModel):
-    """Safe, provider-agnostic response cache for deterministic plain calls."""
+    """Safe, provider-agnostic response cache for completed text responses."""
 
     enabled: bool = Field(default=False)
     path: str = Field(default="~/.llm-eval-router/cache.sqlite3")

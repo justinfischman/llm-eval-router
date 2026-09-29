@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -38,6 +40,7 @@ from litellm.exceptions import APIConnectionError, MidStreamFallbackError
 from llm_eval_router import llm_client
 from llm_eval_router.config import Config, ModelConfig, load_config
 from llm_eval_router.context_budget import ContextBudgetExceededError, budget_messages
+from llm_eval_router.logging_config import structured_event
 from llm_eval_router.model_state import ModelStateStore
 from llm_eval_router.request_context import bind as bind_request_id
 from llm_eval_router.response_cache import ResponseCache, cache_key
@@ -295,6 +298,13 @@ def _extra_completion_kwargs(req: "ChatCompletionRequest") -> dict:
     return extra
 
 
+def _completion_response_is_cacheable(message: "ChatMessage") -> bool:
+    """Cache only final assistant text, not tool-call instructions."""
+    if message.tool_calls:
+        return False
+    return isinstance(message.content, str)
+
+
 def _cached_response_text(payload: dict[str, object]) -> str:
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
@@ -330,6 +340,19 @@ def _cached_str(payload: dict[str, object], key: str, default: str) -> str:
     return value if isinstance(value, str) else default
 
 
+async def _request_json_for_event(request: Request) -> object:
+    try:
+        body = await request.body()
+    except Exception:  # noqa: BLE001 - diagnostic-only path
+        return "<unavailable>"
+    if not body:
+        return None
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        return body.decode("utf-8", errors="replace")
+
+
 def _enforce_model_rate_limit(
     app: FastAPI, request: Request, model: Optional[ModelConfig], model_name: str
 ) -> None:
@@ -361,7 +384,6 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     # Tool execution belongs to the client. MCP server definitions may live in
     # config.yaml so the CLI can import/export/test them, but `serve` must not
     # launch those processes, expose them, inject their schemas, or run tools.
-    mcp_enabled = False
     gateway = None
 
     @contextlib.asynccontextmanager
@@ -382,6 +404,20 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     limiter = Limiter(key_func=get_remote_address)
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+    @app.exception_handler(RequestValidationError)
+    async def _request_validation_error(request: Request, exc: RequestValidationError):
+        errors = jsonable_encoder(exc.errors())
+        structured_event(
+            logger,
+            "http.request.validation_failed",
+            method=request.method,
+            path=request.url.path,
+            query=str(request.url.query),
+            errors=errors,
+            request_body=await _request_json_for_event(request),
+        )
+        return JSONResponse(status_code=422, content={"detail": errors})
 
     # Per-model overrides (ModelConfig.rate_limit_per_minute) need the
     # *routed* model name, which isn't known until inside the handler body -
@@ -414,10 +450,27 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         """
         with bind_request_id() as request_id:
             start = time.monotonic()
+            structured_event(
+                logger,
+                "http.request.start",
+                method=request.method,
+                path=request.url.path,
+                query=str(request.url.query),
+                client=get_remote_address(request),
+                user_agent=request.headers.get("user-agent"),
+            )
             logger.info("%s %s - start", request.method, request.url.path)
             try:
                 response = await call_next(request)
             except Exception:
+                structured_event(
+                    logger,
+                    "http.request.exception",
+                    level=logging.ERROR,
+                    method=request.method,
+                    path=request.url.path,
+                    duration_ms=(time.monotonic() - start) * 1000,
+                )
                 logger.exception(
                     "%s %s - unhandled exception after %.1fms",
                     request.method,
@@ -426,6 +479,14 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 )
                 raise
             response.headers["X-Request-Id"] = request_id
+            structured_event(
+                logger,
+                "http.request.end",
+                method=request.method,
+                path=request.url.path,
+                status_code=response.status_code,
+                duration_ms=(time.monotonic() - start) * 1000,
+            )
             logger.info(
                 "%s %s - %d in %.1fms",
                 request.method,
@@ -437,6 +498,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
 
     @app.get("/health", summary="Liveness check")
     async def health():
+        structured_event(logger, "health.check", configured_servers=len(cfg.mcp.servers))
         mcp_status: dict = {
             "enabled": False,
             "configured_servers": len(cfg.mcp.servers),
@@ -447,6 +509,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     @app.get("/v1/models", summary="List configured models")
     async def list_models():
         cfg: Config = app.state.config
+        structured_event(logger, "models.list", model_count=len(cfg.models))
         auto_entry = {
             "id": AUTO_MODEL_NAME,
             "object": "model",
@@ -474,6 +537,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     @app.get("/v1/router/state", summary="Inspect automatic-routing runtime state")
     async def router_state():
         store = ModelStateStore(app.state.config)
+        structured_event(logger, "router.state.read", model_count=len(store.all()))
         return {
             "object": "router.state",
             "data": {
@@ -492,22 +556,22 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     @app.post("/v1/router/state/reset", summary="Reset automatic-routing runtime state")
     async def reset_router_state(model: Optional[str] = None):
         ModelStateStore(app.state.config).reset(model)
+        structured_event(logger, "router.state.reset", model=model)
         return {"status": "ok", "model": model}
 
     @app.get("/v1/cache/stats", summary="Inspect response cache state")
     async def cache_stats():
+        structured_event(logger, "cache.stats.read")
         return ResponseCache(app.state.config).stats()
 
     @app.post("/v1/cache/clear", summary="Clear response cache")
     async def cache_clear():
         removed = ResponseCache(app.state.config).clear()
+        structured_event(logger, "cache.clear", removed=removed)
         return {"status": "ok", "removed": removed}
 
-    # Server-side tool execution. Only engaged when MCP is on, the routed
-    # model is actually allowed to use tools, and the request isn't
-    # streamed — a streamed response can't be paused mid-flight to run a
-    # tool and resume. Everything else takes the original passthrough
-    # path unchanged.
+    # Tool execution stays client-owned: this route forwards caller-supplied
+    # OpenAI tool schemas and returns model-emitted tool calls unchanged.
     @app.post(
         "/v1/chat/completions",
         response_model=None,
@@ -517,9 +581,11 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     async def chat_completions(request: Request, req: ChatCompletionRequest):
         cfg: Config = app.state.config
         if not req.messages:
+            structured_event(logger, "completion.validation_failed", reason="empty_messages")
             raise HTTPException(400, "`messages` must not be empty.")
 
         if req.model and req.model != AUTO_MODEL_NAME and cfg.get_model(req.model) is None:
+            structured_event(logger, "completion.validation_failed", reason="unknown_model", model=req.model)
             raise HTTPException(404, f"Unknown model '{req.model}'. See GET /v1/models.")
 
         # See _routing_text: re-derives from the most recent turn that
@@ -530,11 +596,30 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         # exclude_none so a message that never used tool_calls/tool_call_id/name
         # doesn't send those keys as explicit nulls to the underlying provider.
         messages = [m.as_litellm_message() for m in req.messages]
+        structured_event(
+            logger,
+            "completion.request",
+            requested_model=req.model,
+            stream=req.stream,
+            message_count=len(req.messages),
+            tools_count=len(req.tools or []),
+            raw_request=req.model_dump(exclude_none=True),
+            routing_text=routing_text,
+            normalized_messages=messages,
+        )
         try:
             budgeted = budget_messages(messages, cfg)
         except ContextBudgetExceededError as exc:
+            structured_event(logger, "context_budget.rejected", estimated_reason=str(exc))
             raise HTTPException(400, str(exc)) from exc
         messages = budgeted.messages
+        structured_event(
+            logger,
+            "context_budget.applied",
+            estimated_tokens=budgeted.estimated_tokens,
+            truncated=budgeted.truncated,
+            message_count=len(messages),
+        )
         if budgeted.truncated:
             logger.info(
                 "Context budget truncated request to an estimated %d token(s).",
@@ -546,9 +631,18 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             pin_model = req.model if (req.model and req.model != AUTO_MODEL_NAME) else None
             model_name = pin_model or select_model(routing_text, cfg, prompt_tokens=budgeted.estimated_tokens)
         except RuntimeError as exc:
+            structured_event(logger, "routing.failed", level=logging.WARNING, error=str(exc))
             logger.warning("Routing failed for request: %s", exc)
             raise HTTPException(400, str(exc)) from exc
 
+        structured_event(
+            logger,
+            "completion.routed",
+            selected_model=model_name,
+            pinned=pin_model is not None,
+            stream=req.stream,
+            tools_count=len(req.tools or []),
+        )
         logger.info(
             "Routed to '%s' (pinned=%s, stream=%s, tools=%d)",
             model_name,
@@ -558,22 +652,27 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         )
 
         _enforce_model_rate_limit(app, request, cfg.get_model(model_name), model_name)
+        structured_event(logger, "rate_limit.checked", model=model_name)
 
         cache = ResponseCache(cfg)
-        use_cache = bool(
-            cfg.cache.enabled
-            and gateway is None
-            and not req.tools
-            and "tools" not in extra_kwargs
-        )
+        use_cache = cfg.cache.enabled
         response_cache_key = cache_key(messages, model_name, extra_kwargs) if use_cache else None
+        structured_event(
+            logger,
+            "cache.lookup",
+            enabled=cfg.cache.enabled,
+            used=use_cache,
+            key=response_cache_key,
+        )
         if response_cache_key is not None:
             cached = cache.get(response_cache_key)
             if cached is not None:
+                structured_event(logger, "cache.hit", key=response_cache_key, model=model_name, stream=req.stream)
                 logger.info("Cache hit for model '%s'.", model_name)
                 if req.stream:
                     return _stream_cached_response(cached)
                 return JSONResponse(cached)
+            structured_event(logger, "cache.miss", key=response_cache_key, model=model_name)
 
         if req.stream:
             return await _stream_response(
@@ -589,11 +688,17 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         try:
             response, routed_model = await llm_client.complete(messages, model_name, cfg, **extra_kwargs)
         except llm_client.NoModelsAvailableError as exc:
+            structured_event(logger, "completion.failed", level=logging.WARNING, model=model_name, error=str(exc))
             logger.warning("Completion for '%s' failed: %s", model_name, exc)
             raise HTTPException(502, str(exc)) from exc
 
         choice = response.choices[0]
         usage = getattr(response, "usage", None)
+        message = ChatMessage(
+            role="assistant",
+            content=choice.message.content,
+            tool_calls=_serialize_tool_calls(getattr(choice.message, "tool_calls", None)),
+        )
         body = ChatCompletionResponse(
             id=response.id,
             created=int(response.created) if getattr(response, "created", None) else int(time.time()),
@@ -602,11 +707,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             choices=[
                 ChatCompletionChoice(
                     index=0,
-                    message=ChatMessage(
-                        role="assistant",
-                        content=choice.message.content,
-                        tool_calls=_serialize_tool_calls(getattr(choice.message, "tool_calls", None)),
-                    ),
+                    message=message,
                     finish_reason=choice.finish_reason,
                 )
             ],
@@ -616,8 +717,27 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 total_tokens=getattr(usage, "total_tokens", 0) or 0,
             ),
         )
-        if response_cache_key is not None:
+        if response_cache_key is not None and _completion_response_is_cacheable(message):
             cache.set(response_cache_key, body.model_dump())
+            structured_event(logger, "cache.write", key=response_cache_key, model=routed_model)
+        elif response_cache_key is not None:
+            structured_event(
+                logger,
+                "cache.write.skipped",
+                key=response_cache_key,
+                model=routed_model,
+                reason="tool_call_response",
+            )
+        structured_event(
+            logger,
+            "completion.response",
+            response_id=body.id,
+            requested_model=body.model,
+            routed_model=routed_model,
+            finish_reason=body.choices[0].finish_reason,
+            usage=body.usage.model_dump(),
+            response=body.model_dump(),
+        )
         return body
 
     return app
@@ -685,7 +805,9 @@ async def _stream_response(
     try:
         chunks, routed_model = await llm_client.stream(messages, model_name, cfg, **extra_kwargs)
     except llm_client.NoModelsAvailableError as exc:
+        structured_event(logger, "stream.failed_to_start", level=logging.WARNING, model=model_name, error=str(exc))
         raise HTTPException(502, str(exc)) from exc
+    structured_event(logger, "stream.started", requested_model=requested_model, routed_model=routed_model)
 
     async def event_source():
         chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -707,6 +829,7 @@ async def _stream_response(
         finish_reason: Optional[str] = None
         stream_error: Optional[str] = None
         content_parts: list[str] = []
+        chunk_count = 0
         saw_tool_call = False
         # contextlib.aclosing guarantees chunks.aclose() runs even if this
         # generator is torn down early - e.g. the client disconnects (they
@@ -740,6 +863,7 @@ async def _stream_response(
                     if tool_call_deltas:
                         saw_tool_call = True
                         delta_payload["tool_calls"] = _serialize_tool_call_deltas(tool_call_deltas)
+                    chunk_count += 1
 
                     payload = {
                         "id": chunk_id,
@@ -766,6 +890,13 @@ async def _stream_response(
                     exc,
                 )
                 stream_error = str(exc)
+                structured_event(
+                    logger,
+                    "stream.mid_response_error",
+                    level=logging.WARNING,
+                    routed_model=routed_model,
+                    error=str(exc),
+                )
             except Exception as exc:  # noqa: BLE001
                 # llm_client.stream() already fell back quickly - it buffers
                 # and checks each candidate's first chunk before returning,
@@ -777,6 +908,13 @@ async def _stream_response(
                 # letting the exception blow up the connection.
                 logger.exception("Stream from '%s' failed mid-response", routed_model)
                 stream_error = str(exc)
+                structured_event(
+                    logger,
+                    "stream.mid_response_error",
+                    level=logging.ERROR,
+                    routed_model=routed_model,
+                    error=str(exc),
+                )
 
         final_payload = {
             "id": chunk_id,
@@ -810,6 +948,17 @@ async def _stream_response(
                 usage=Usage(),
             )
             cache.set(response_cache_key, cached_body.model_dump())
+            structured_event(logger, "cache.write", key=response_cache_key, model=routed_model, stream=True)
+        structured_event(
+            logger,
+            "stream.finished",
+            routed_model=routed_model,
+            finish_reason=finish_reason or ("error" if stream_error else "stop"),
+            chunk_count=chunk_count,
+            content_chars=len("".join(content_parts)),
+            saw_tool_call=saw_tool_call,
+            error=stream_error,
+        )
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
@@ -833,6 +982,7 @@ def run_server(config: Optional[Config] = None) -> None:
     log_file = configure_logging(
         level=cfg.server.log_level,
         log_file=Path(cfg.server.log_file) if cfg.server.log_file else None,
+        event_log_file=Path(cfg.server.event_log_file) if cfg.server.event_log_file else None,
         force=True,
     )
     logger.info("Logging to %s (console level: %s)", log_file, cfg.server.log_level)
