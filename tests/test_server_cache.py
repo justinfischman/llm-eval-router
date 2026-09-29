@@ -288,7 +288,7 @@ def test_streaming_tool_result_completion_uses_cache(monkeypatch: MonkeyPatch, t
 
     assert first.status_code == 200
     assert second.status_code == 200
-    assert '"content": "call-1 "' in first.text
+    assert '"content": "call-1 done"' in first.text
     assert '"content": "call-1 done"' in second.text
     assert stream.calls == 1
 

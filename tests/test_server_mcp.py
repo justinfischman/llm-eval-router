@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import AsyncIterator
 
 from fastapi.testclient import TestClient
 
@@ -155,6 +156,67 @@ def test_disabled_tool_mode_rejects_tool_requests() -> None:
         response = _completion(client, tools=[caller_tool])
 
     assert response.status_code == 400
+
+
+def test_native_tool_mode_normalizes_fenced_json_tool_call(monkeypatch) -> None:
+    model = _ScriptedModel(_reply('```json\n{"name":"client_tool","arguments":{"x":1}}\n```'))
+    monkeypatch.setattr(llm_client, "complete", model)
+    cfg = Config(
+        models=[ModelConfig(name="m", provider="ollama")],
+        default_model="m",
+    )
+    caller_tool = {
+        "type": "function",
+        "function": {"name": "client_tool", "parameters": {"type": "object"}},
+    }
+
+    with TestClient(create_app(cfg)) as client:
+        response = _completion(client, tools=[caller_tool])
+
+    body = response.json()
+    assert body["choices"][0]["finish_reason"] == "tool_calls"
+    message = body["choices"][0]["message"]
+    assert message["content"] is None
+    assert message["tool_calls"][0]["function"]["name"] == "client_tool"
+    assert message["tool_calls"][0]["function"]["arguments"] == '{"x":1}'
+    assert model.calls[0]["kwargs"]["tools"] == [caller_tool]
+    assert "If native tool-calling is unavailable" in model.calls[0]["messages"][0]["content"]
+
+
+def test_streaming_native_tool_mode_normalizes_text_tool_call(monkeypatch) -> None:
+    async def fake_stream(
+        messages: list[dict[str, object]],
+        model_name: str,
+        config: Config,
+        **kwargs: object,
+    ) -> tuple[AsyncIterator[SimpleNamespace], str]:
+        async def chunks() -> AsyncIterator[SimpleNamespace]:
+            delta = SimpleNamespace(
+                content='```json\n{"name":"client_tool","arguments":{"x":1}}\n```',
+                tool_calls=None,
+            )
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason="stop")])
+
+        return chunks(), model_name
+
+    monkeypatch.setattr(llm_client, "stream", fake_stream)
+    cfg = Config(
+        models=[ModelConfig(name="m", provider="ollama")],
+        default_model="m",
+    )
+    caller_tool = {
+        "type": "function",
+        "function": {"name": "client_tool", "parameters": {"type": "object"}},
+    }
+
+    with TestClient(create_app(cfg)) as client:
+        response = _completion(client, stream=True, tools=[caller_tool])
+
+    assert response.status_code == 200
+    assert '"tool_calls":' in response.text
+    assert '"name": "client_tool"' in response.text
+    assert '"finish_reason": "tool_calls"' in response.text
+    assert '"content": "```json' not in response.text
 
 
 def test_streaming_prompted_tool_mode_normalizes_json_tool_call(monkeypatch) -> None:

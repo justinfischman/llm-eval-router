@@ -376,12 +376,13 @@ def _tool_names(tools: List[Dict[str, object]]) -> set[str]:
     return names
 
 
-def _prompted_tool_instruction(tools: List[Dict[str, object]], tool_choice: object | None) -> dict[str, object]:
-    """Tell a text-only model how to request a client-executed tool."""
+def _tool_compatibility_instruction(tools: List[Dict[str, object]], tool_choice: object | None) -> dict[str, object]:
+    """Tell models how to request tools when native tool-calling fails."""
     return {
         "role": "system",
         "content": (
-            "When a tool is needed, respond only with JSON in this exact shape: "
+            "If you can call tools natively, use the provided tool schema. "
+            "If native tool-calling is unavailable and a tool is needed, respond only with JSON in this exact shape: "
             '{"tool_calls":[{"name":"tool_name","arguments":{}}]}. '
             "Use only the listed tool names and argument schemas. Do not execute tools. "
             "If no tool is needed, answer normally. "
@@ -397,41 +398,82 @@ def _messages_for_tool_mode(
     tool_choice: object | None,
     tool_mode: ToolMode,
 ) -> List[dict[str, object]]:
-    if tool_mode != ToolMode.PROMPTED or not tools or tool_choice == "none":
+    if tool_mode == ToolMode.DISABLED or not tools or tool_choice == "none":
         return messages
-    return [_prompted_tool_instruction(tools, tool_choice), *messages]
+    return [_tool_compatibility_instruction(tools, tool_choice), *messages]
 
 
-def _prompted_tool_calls(content: object, tools: List[Dict[str, object]] | None) -> Optional[List[dict]]:
+def _json_text_from_content(content: str) -> str:
+    stripped = content.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    lines = stripped.splitlines()
+    if len(lines) < 3:
+        return stripped
+    opening = lines[0].strip().lower()
+    if opening not in {"```", "```json"} or lines[-1].strip() != "```":
+        return stripped
+    return "\n".join(lines[1:-1]).strip()
+
+
+def _tool_arguments_json(arguments: object) -> str | None:
+    if isinstance(arguments, dict):
+        return json.dumps(arguments, separators=(",", ":"))
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict):
+            return json.dumps(parsed, separators=(",", ":"))
+    return None
+
+
+def _raw_tool_calls_from_payload(payload: object) -> list[object] | None:
+    if not isinstance(payload, dict):
+        return None
+    raw_calls = payload.get("tool_calls")
+    if raw_calls is None and isinstance(payload.get("tool_call"), dict):
+        raw_calls = [payload["tool_call"]]
+    if raw_calls is None and isinstance(payload.get("name"), str):
+        raw_calls = [payload]
+    return raw_calls if isinstance(raw_calls, list) else None
+
+
+def _text_tool_calls(content: object, tools: List[Dict[str, object]] | None) -> Optional[List[dict]]:
     if not isinstance(content, str) or not tools:
         return None
     try:
-        payload = json.loads(content)
+        payload = json.loads(_json_text_from_content(content))
     except json.JSONDecodeError:
         return None
-    raw_calls = payload.get("tool_calls") if isinstance(payload, dict) else None
-    if raw_calls is None and isinstance(payload, dict) and isinstance(payload.get("tool_call"), dict):
-        raw_calls = [payload["tool_call"]]
-    if not isinstance(raw_calls, list):
+    raw_calls = _raw_tool_calls_from_payload(payload)
+    if raw_calls is None:
         return None
     allowed = _tool_names(tools)
     calls: List[dict] = []
     for raw in raw_calls:
         if not isinstance(raw, dict):
             return None
-        name = raw.get("name")
-        arguments = raw.get("arguments", {})
+        function = raw.get("function")
+        if isinstance(function, dict):
+            name = function.get("name")
+            arguments = function.get("arguments", {})
+        else:
+            name = raw.get("name")
+            arguments = raw.get("arguments", {})
         if not isinstance(name, str) or name not in allowed:
             return None
-        if not isinstance(arguments, dict):
+        arguments_json = _tool_arguments_json(arguments)
+        if arguments_json is None:
             return None
         calls.append(
             {
-                "id": f"call_{uuid.uuid4().hex[:12]}",
+                "id": raw.get("id") if isinstance(raw.get("id"), str) else f"call_{uuid.uuid4().hex[:12]}",
                 "type": "function",
                 "function": {
                     "name": name,
-                    "arguments": json.dumps(arguments, separators=(",", ":")),
+                    "arguments": arguments_json,
                 },
             }
         )
@@ -874,6 +916,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 req.model or AUTO_MODEL_NAME,
                 cfg,
                 extra_kwargs,
+                req.tools,
                 cache,
                 response_cache_key,
                 budgeted.estimated_tokens,
@@ -888,17 +931,13 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             raise HTTPException(502, str(exc)) from exc
 
         choice = response.choices[0]
-        prompted_tool_calls = (
-            _prompted_tool_calls(choice.message.content, req.tools)
-            if tool_mode == ToolMode.PROMPTED
-            else None
-        )
+        text_tool_calls = _text_tool_calls(choice.message.content, req.tools)
         message = ChatMessage(
             role="assistant",
-            content=None if prompted_tool_calls else choice.message.content,
-            tool_calls=prompted_tool_calls or _serialize_tool_calls(getattr(choice.message, "tool_calls", None)),
+            content=None if text_tool_calls else choice.message.content,
+            tool_calls=text_tool_calls or _serialize_tool_calls(getattr(choice.message, "tool_calls", None)),
         )
-        finish_reason = "tool_calls" if prompted_tool_calls else choice.finish_reason
+        finish_reason = "tool_calls" if text_tool_calls else choice.finish_reason
         usage, usage_source = _usage_from_response(
             getattr(response, "usage", None),
             prompt_tokens_estimate=budgeted.estimated_tokens,
@@ -1031,7 +1070,7 @@ async def _stream_prompted_response(
 
     choice = response.choices[0]
     content = choice.message.content
-    tool_calls = _prompted_tool_calls(content, tools)
+    tool_calls = _text_tool_calls(content, tools)
     chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     completion_message = ChatMessage(
@@ -1096,6 +1135,7 @@ async def _stream_response(
     requested_model: str,
     cfg: Config,
     extra_kwargs: dict,
+    tools: List[Dict[str, object]] | None,
     cache: ResponseCache,
     response_cache_key: str | None,
     prompt_tokens_estimate: int,
@@ -1132,6 +1172,7 @@ async def _stream_response(
         provider_usage: object | None = None
         chunk_count = 0
         saw_tool_call = False
+        buffer_text_for_tool_compat = bool(tools)
         # contextlib.aclosing guarantees chunks.aclose() runs even if this
         # generator is torn down early - e.g. the client disconnects (they
         # close the tab, hit stop, or their HTTP client times out) while
@@ -1165,11 +1206,14 @@ async def _stream_response(
                     delta_payload: dict = {}
                     if content:
                         content_parts.append(content)
-                        delta_payload["content"] = content
+                        if not buffer_text_for_tool_compat:
+                            delta_payload["content"] = content
                     if tool_call_deltas:
                         saw_tool_call = True
                         tool_call_parts.append(json.dumps(_serialize_tool_call_deltas(tool_call_deltas), default=str))
                         delta_payload["tool_calls"] = _serialize_tool_call_deltas(tool_call_deltas)
+                    if not delta_payload:
+                        continue
                     chunk_count += 1
 
                     payload = {
@@ -1223,7 +1267,49 @@ async def _stream_response(
                     error=str(exc),
                 )
 
-        completion_text = "".join(content_parts) + "".join(tool_call_parts)
+        buffered_content = "".join(content_parts)
+        text_tool_calls = (
+            _text_tool_calls(buffered_content, tools)
+            if buffer_text_for_tool_compat and not saw_tool_call
+            else None
+        )
+        if text_tool_calls:
+            saw_tool_call = True
+            finish_reason = "tool_calls"
+            tool_call_parts.append(json.dumps(text_tool_calls, default=str))
+            tool_payload = {
+                "id": chunk_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": routed_model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"tool_calls": text_tool_calls},
+                        "finish_reason": None,
+                    }
+                ],
+            }
+            chunk_count += 1
+            yield f"data: {json.dumps(tool_payload)}\n\n"
+        elif buffer_text_for_tool_compat and buffered_content:
+            content_payload = {
+                "id": chunk_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": routed_model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": buffered_content},
+                        "finish_reason": None,
+                    }
+                ],
+            }
+            chunk_count += 1
+            yield f"data: {json.dumps(content_payload)}\n\n"
+
+        completion_text = buffered_content + "".join(tool_call_parts)
         usage, usage_source = _usage_from_response(
             provider_usage,
             prompt_tokens_estimate=prompt_tokens_estimate,
@@ -1262,7 +1348,7 @@ async def _stream_response(
                 choices=[
                     ChatCompletionChoice(
                         index=0,
-                        message=ChatMessage(role="assistant", content="".join(content_parts)),
+                        message=ChatMessage(role="assistant", content=buffered_content),
                         finish_reason=finish_reason or "stop",
                     )
                 ],
@@ -1276,7 +1362,7 @@ async def _stream_response(
             routed_model=routed_model,
             finish_reason=finish_reason or ("error" if stream_error else "stop"),
             chunk_count=chunk_count,
-            content_chars=len("".join(content_parts)),
+            content_chars=len(buffered_content),
             saw_tool_call=saw_tool_call,
             usage=usage.model_dump(),
             usage_source=usage_source,
