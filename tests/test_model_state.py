@@ -27,6 +27,18 @@ def test_model_state_records_success_and_reset(tmp_path):
     assert store.get("standard").successes == 0
 
 
+def test_model_state_records_usage_without_counting_another_success(tmp_path):
+    cfg = _config(tmp_path)
+    store = ModelStateStore(cfg)
+
+    store.record_success("standard", latency_ms=25.0, total_tokens=0)
+    store.record_usage("standard", total_tokens=7, prompt_tokens=3, completion_tokens=4)
+
+    state = store.get("standard")
+    assert state.successes == 1
+    assert state.total_tokens == 7
+
+
 def test_model_state_records_retry_after_cooldown(tmp_path):
     cfg = _config(tmp_path)
     store = ModelStateStore(cfg)

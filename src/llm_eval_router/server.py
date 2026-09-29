@@ -39,7 +39,11 @@ from litellm.exceptions import APIConnectionError, MidStreamFallbackError
 
 from llm_eval_router import llm_client
 from llm_eval_router.config import Config, ModelConfig, ToolMode, load_config
-from llm_eval_router.context_budget import ContextBudgetExceededError, budget_messages
+from llm_eval_router.context_budget import (
+    ContextBudgetExceededError,
+    budget_messages,
+    estimate_text_tokens,
+)
 from llm_eval_router.logging_config import structured_event
 from llm_eval_router.model_state import ModelStateStore
 from llm_eval_router.request_context import bind as bind_request_id
@@ -177,6 +181,84 @@ class ChatCompletionResponse(BaseModel):
     routed_model: str = Field(description="The configured model name that actually served this request.")
     choices: List[ChatCompletionChoice]
     usage: Usage
+
+
+def _usage_int(usage: object | None, key: str) -> int:
+    if usage is None:
+        return 0
+    if isinstance(usage, dict):
+        value = usage.get(key, 0)
+    else:
+        value = getattr(usage, key, 0)
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    return 0
+
+
+def _usage_has_tokens(usage: object | None) -> bool:
+    return any(
+        _usage_int(usage, key) > 0
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+    )
+
+
+def _usage_from_response(
+    provider_usage: object | None,
+    *,
+    prompt_tokens_estimate: int,
+    completion_text: str,
+) -> tuple[Usage, str]:
+    prompt_tokens = _usage_int(provider_usage, "prompt_tokens")
+    completion_tokens = _usage_int(provider_usage, "completion_tokens")
+    total_tokens = _usage_int(provider_usage, "total_tokens")
+    source = "provider" if _usage_has_tokens(provider_usage) else "estimate"
+
+    if prompt_tokens <= 0:
+        prompt_tokens = prompt_tokens_estimate
+    if completion_tokens <= 0:
+        completion_tokens = estimate_text_tokens(completion_text)
+    if total_tokens <= 0:
+        total_tokens = prompt_tokens + completion_tokens
+
+    return (
+        Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+        ),
+        source,
+    )
+
+
+def _completion_usage_text(message: "ChatMessage") -> str:
+    content = message.content if isinstance(message.content, str) else ""
+    tool_calls = message.tool_calls or []
+    if not tool_calls:
+        return content
+    return content + json.dumps(tool_calls, default=str, separators=(",", ":"))
+
+
+def _record_server_usage(
+    cfg: Config,
+    *,
+    routed_model: str,
+    usage: Usage,
+    source: str,
+    stream: bool,
+) -> None:
+    TokenUsageLogger().record_usage(
+        model=routed_model,
+        usage=usage.model_dump(),
+        metadata={"source": source, "stream": stream},
+    )
+    ModelStateStore(cfg).record_usage(
+        routed_model,
+        usage.total_tokens,
+        usage.prompt_tokens,
+        usage.completion_tokens,
+    )
 
 
 def _serialize_tool_calls(tool_calls: Any) -> Optional[List[dict]]:
@@ -685,13 +767,16 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         except ContextBudgetExceededError as exc:
             structured_event(logger, "context_budget.rejected", estimated_reason=str(exc))
             raise HTTPException(400, str(exc)) from exc
+        context_truncated = budgeted.truncated
         messages = budgeted.messages
         structured_event(
             logger,
             "context_budget.applied",
             estimated_tokens=budgeted.estimated_tokens,
+            original_estimated_tokens=budgeted.original_estimated_tokens,
             truncated=budgeted.truncated,
             message_count=len(messages),
+            original_message_count=budgeted.original_message_count,
         )
         if budgeted.truncated:
             logger.info(
@@ -732,7 +817,18 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         except ContextBudgetExceededError as exc:
             structured_event(logger, "context_budget.rejected", estimated_reason=str(exc), phase="tool_adapted")
             raise HTTPException(400, str(exc)) from exc
+        context_truncated = context_truncated or budgeted.truncated
         messages = budgeted.messages
+        structured_event(
+            logger,
+            "context_budget.applied",
+            phase="tool_adapted",
+            estimated_tokens=budgeted.estimated_tokens,
+            original_estimated_tokens=budgeted.original_estimated_tokens,
+            truncated=budgeted.truncated,
+            message_count=len(messages),
+            original_message_count=budgeted.original_message_count,
+        )
         extra_kwargs = _extra_completion_kwargs(req, tool_mode)
 
         _enforce_model_rate_limit(app, request, model_cfg, model_name)
@@ -769,6 +865,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                     req.tools,
                     cache,
                     response_cache_key,
+                    budgeted.estimated_tokens,
+                    context_truncated,
                 )
             return await _stream_response(
                 messages,
@@ -778,6 +876,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 extra_kwargs,
                 cache,
                 response_cache_key,
+                budgeted.estimated_tokens,
+                context_truncated,
             )
 
         try:
@@ -788,7 +888,6 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             raise HTTPException(502, str(exc)) from exc
 
         choice = response.choices[0]
-        usage = getattr(response, "usage", None)
         prompted_tool_calls = (
             _prompted_tool_calls(choice.message.content, req.tools)
             if tool_mode == ToolMode.PROMPTED
@@ -800,6 +899,19 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             tool_calls=prompted_tool_calls or _serialize_tool_calls(getattr(choice.message, "tool_calls", None)),
         )
         finish_reason = "tool_calls" if prompted_tool_calls else choice.finish_reason
+        usage, usage_source = _usage_from_response(
+            getattr(response, "usage", None),
+            prompt_tokens_estimate=budgeted.estimated_tokens,
+            completion_text=_completion_usage_text(message),
+        )
+        if usage_source == "estimate":
+            _record_server_usage(
+                cfg,
+                routed_model=routed_model,
+                usage=usage,
+                source=usage_source,
+                stream=False,
+            )
         body = ChatCompletionResponse(
             id=response.id,
             created=int(response.created) if getattr(response, "created", None) else int(time.time()),
@@ -812,11 +924,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                     finish_reason=finish_reason,
                 )
             ],
-            usage=Usage(
-                prompt_tokens=getattr(usage, "prompt_tokens", 0) or 0,
-                completion_tokens=getattr(usage, "completion_tokens", 0) or 0,
-                total_tokens=getattr(usage, "total_tokens", 0) or 0,
-            ),
+            usage=usage,
         )
         if response_cache_key is not None and _completion_response_is_cacheable(message):
             cache.set(response_cache_key, body.model_dump())
@@ -837,9 +945,15 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             routed_model=routed_model,
             finish_reason=body.choices[0].finish_reason,
             usage=body.usage.model_dump(),
+            usage_source=usage_source,
+            context_truncated=context_truncated,
             response=body.model_dump(),
         )
-        return body
+        headers = {
+            "X-Prompt-Tokens-Estimated": str(budgeted.estimated_tokens),
+            "X-Context-Truncated": str(context_truncated).lower(),
+        }
+        return JSONResponse(body.model_dump(), headers=headers)
 
     return app
 
@@ -852,6 +966,8 @@ def _stream_cached_response(cached: dict[str, object]) -> StreamingResponse:
     created = _cached_int(cached, "created", int(time.time()))
     content = _cached_response_text(cached)
     finish_reason = _cached_finish_reason(cached)
+    usage_payload = cached.get("usage")
+    usage = usage_payload if isinstance(usage_payload, dict) else Usage().model_dump()
 
     async def event_source():
         first_payload = {
@@ -883,6 +999,7 @@ def _stream_cached_response(cached: dict[str, object]) -> StreamingResponse:
             "choices": [
                 {"index": 0, "delta": {}, "finish_reason": finish_reason}
             ],
+            "usage": usage,
         }
         yield f"data: {json.dumps(final_payload)}\n\n"
         yield "data: [DONE]\n\n"
@@ -903,6 +1020,8 @@ async def _stream_prompted_response(
     tools: List[Dict[str, object]] | None,
     cache: ResponseCache,
     response_cache_key: str | None,
+    prompt_tokens_estimate: int,
+    context_truncated: bool,
 ) -> StreamingResponse:
     try:
         response, routed_model = await llm_client.complete(messages, model_name, cfg, **extra_kwargs)
@@ -915,6 +1034,24 @@ async def _stream_prompted_response(
     tool_calls = _prompted_tool_calls(content, tools)
     chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
+    completion_message = ChatMessage(
+        role="assistant",
+        content=None if tool_calls else content,
+        tool_calls=tool_calls,
+    )
+    usage, usage_source = _usage_from_response(
+        getattr(response, "usage", None),
+        prompt_tokens_estimate=prompt_tokens_estimate,
+        completion_text=_completion_usage_text(completion_message),
+    )
+    if usage_source == "estimate":
+        _record_server_usage(
+            cfg,
+            routed_model=routed_model,
+            usage=usage,
+            source=usage_source,
+            stream=True,
+        )
 
     async def event_source():
         yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': routed_model, 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n"
@@ -923,7 +1060,7 @@ async def _stream_prompted_response(
         elif isinstance(content, str) and content:
             yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': routed_model, 'choices': [{'index': 0, 'delta': {'content': content}, 'finish_reason': None}]})}\n\n"
         finish_reason = "tool_calls" if tool_calls else choice.finish_reason or "stop"
-        yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': routed_model, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish_reason}]})}\n\n"
+        yield f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': created, 'model': routed_model, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish_reason}], 'usage': usage.model_dump()})}\n\n"
         if response_cache_key is not None and not tool_calls and isinstance(content, str):
             cached_body = ChatCompletionResponse(
                 id=chunk_id,
@@ -933,11 +1070,11 @@ async def _stream_prompted_response(
                 choices=[
                     ChatCompletionChoice(
                         index=0,
-                        message=ChatMessage(role="assistant", content=content),
+                        message=completion_message,
                         finish_reason=finish_reason,
                     )
                 ],
-                usage=Usage(),
+                usage=usage,
             )
             cache.set(response_cache_key, cached_body.model_dump())
         yield "data: [DONE]\n\n"
@@ -945,7 +1082,11 @@ async def _stream_prompted_response(
     return StreamingResponse(
         event_source(),
         media_type="text/event-stream",
-        headers={"X-Routed-Model": routed_model},
+        headers={
+            "X-Routed-Model": routed_model,
+            "X-Prompt-Tokens-Estimated": str(prompt_tokens_estimate),
+            "X-Context-Truncated": str(context_truncated).lower(),
+        },
     )
 
 
@@ -957,6 +1098,8 @@ async def _stream_response(
     extra_kwargs: dict,
     cache: ResponseCache,
     response_cache_key: str | None,
+    prompt_tokens_estimate: int,
+    context_truncated: bool,
 ) -> StreamingResponse:
     try:
         chunks, routed_model = await llm_client.stream(messages, model_name, cfg, **extra_kwargs)
@@ -985,6 +1128,8 @@ async def _stream_response(
         finish_reason: Optional[str] = None
         stream_error: Optional[str] = None
         content_parts: list[str] = []
+        tool_call_parts: list[str] = []
+        provider_usage: object | None = None
         chunk_count = 0
         saw_tool_call = False
         # contextlib.aclosing guarantees chunks.aclose() runs even if this
@@ -1002,6 +1147,11 @@ async def _stream_response(
         async with contextlib.aclosing(chunks):
             try:
                 async for chunk in chunks:
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if _usage_has_tokens(chunk_usage):
+                        provider_usage = chunk_usage
+                    if not getattr(chunk, "choices", None):
+                        continue
                     choice = chunk.choices[0]
                     delta_obj = choice.delta
                     content = delta_obj.content or ""
@@ -1018,6 +1168,7 @@ async def _stream_response(
                         delta_payload["content"] = content
                     if tool_call_deltas:
                         saw_tool_call = True
+                        tool_call_parts.append(json.dumps(_serialize_tool_call_deltas(tool_call_deltas), default=str))
                         delta_payload["tool_calls"] = _serialize_tool_call_deltas(tool_call_deltas)
                     chunk_count += 1
 
@@ -1072,6 +1223,19 @@ async def _stream_response(
                     error=str(exc),
                 )
 
+        completion_text = "".join(content_parts) + "".join(tool_call_parts)
+        usage, usage_source = _usage_from_response(
+            provider_usage,
+            prompt_tokens_estimate=prompt_tokens_estimate,
+            completion_text=completion_text,
+        )
+        _record_server_usage(
+            cfg,
+            routed_model=routed_model,
+            usage=usage,
+            source=usage_source,
+            stream=True,
+        )
         final_payload = {
             "id": chunk_id,
             "object": "chat.completion.chunk",
@@ -1084,6 +1248,7 @@ async def _stream_response(
                     "finish_reason": finish_reason or ("error" if stream_error else "stop"),
                 }
             ],
+            "usage": usage.model_dump(),
         }
         if stream_error:
             final_payload["error"] = {"message": stream_error, "type": "mid_stream_error"}
@@ -1101,7 +1266,7 @@ async def _stream_response(
                         finish_reason=finish_reason or "stop",
                     )
                 ],
-                usage=Usage(),
+                usage=usage,
             )
             cache.set(response_cache_key, cached_body.model_dump())
             structured_event(logger, "cache.write", key=response_cache_key, model=routed_model, stream=True)
@@ -1113,6 +1278,9 @@ async def _stream_response(
             chunk_count=chunk_count,
             content_chars=len("".join(content_parts)),
             saw_tool_call=saw_tool_call,
+            usage=usage.model_dump(),
+            usage_source=usage_source,
+            context_truncated=context_truncated,
             error=stream_error,
         )
         yield "data: [DONE]\n\n"
@@ -1120,7 +1288,11 @@ async def _stream_response(
     return StreamingResponse(
         event_source(),
         media_type="text/event-stream",
-        headers={"X-Routed-Model": routed_model},
+        headers={
+            "X-Routed-Model": routed_model,
+            "X-Prompt-Tokens-Estimated": str(prompt_tokens_estimate),
+            "X-Context-Truncated": str(context_truncated).lower(),
+        },
     )
 
 

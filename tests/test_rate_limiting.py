@@ -185,6 +185,29 @@ def test_mid_stream_error_ends_the_sse_stream_without_crashing(monkeypatch):
         assert "data: [DONE]" in response.text
 
 
+def test_streaming_response_includes_usage_from_provider_metadata(monkeypatch):
+    async def chunks():
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content="hello", tool_calls=None), finish_reason=None)]
+        )
+        yield SimpleNamespace(
+            choices=[],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12),
+        )
+
+    async def fake_stream(messages, model_name, config, **kwargs):
+        return chunks(), model_name
+
+    monkeypatch.setattr(llm_client, "stream", fake_stream)
+
+    with TestClient(create_app(_config())) as client:
+        response = _completion(client, stream=True)
+
+    assert response.status_code == 200
+    assert '"usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}' in response.text
+    assert "data: [DONE]" in response.text
+
+
 # -- token usage logging ----------------------------------------------------
 def test_token_usage_logger_appends_a_json_line(tmp_path):
     log_file = tmp_path / "usage.jsonl"
@@ -207,6 +230,21 @@ def test_token_usage_logger_appends_a_json_line(tmp_path):
         "completion_tokens": 5,
         "total_tokens": 15,
     }
+
+
+def test_token_usage_logger_reads_dict_usage(tmp_path):
+    log_file = tmp_path / "usage.jsonl"
+    usage_logger = TokenUsageLogger(log_file=log_file)
+
+    usage_logger.record_usage(
+        model="openai/gpt-4",
+        usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    )
+
+    entry = json.loads(log_file.read_text().strip())
+    assert entry["prompt_tokens"] == 10
+    assert entry["completion_tokens"] == 5
+    assert entry["total_tokens"] == 15
 
 
 def test_token_usage_logger_never_raises_on_write_failure(tmp_path):

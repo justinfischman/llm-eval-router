@@ -15,6 +15,35 @@ from llm_eval_router.config import Config, ModelConfig, Provider, Tier
 _RETRY_AFTER = re.compile(r"retry(?:\s|-)?(?:after|in)[^\d]*(\d+)", re.IGNORECASE)
 
 
+def _int_field(raw: dict[str, object], key: str, default: int = 0) -> int:
+    value = raw.get(key, default)
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float, str)):
+        try:
+            return int(value)
+        except ValueError:
+            return default
+    return default
+
+
+def _float_field(raw: dict[str, object], key: str, default: float = 0.0) -> float:
+    value = raw.get(key, default)
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float, str)):
+        try:
+            return float(value)
+        except ValueError:
+            return default
+    return default
+
+
+def _str_field(raw: dict[str, object], key: str) -> str | None:
+    value = raw.get(key)
+    return value if isinstance(value, str) else None
+
+
 @dataclass(frozen=True)
 class ModelRuntimeState:
     successes: int = 0
@@ -54,12 +83,12 @@ class ModelStateStore:
     def get(self, model_name: str) -> ModelRuntimeState:
         raw = self._read().get(model_name, {})
         return ModelRuntimeState(
-            successes=int(raw.get("successes", 0)),
-            failures=int(raw.get("failures", 0)),
-            total_latency_ms=float(raw.get("total_latency_ms", 0.0)),
-            total_tokens=int(raw.get("total_tokens", 0)),
-            cooldown_until=float(raw.get("cooldown_until", 0.0)),
-            last_error=raw.get("last_error"),
+            successes=_int_field(raw, "successes"),
+            failures=_int_field(raw, "failures"),
+            total_latency_ms=_float_field(raw, "total_latency_ms"),
+            total_tokens=_int_field(raw, "total_tokens"),
+            cooldown_until=_float_field(raw, "cooldown_until"),
+            last_error=_str_field(raw, "last_error"),
         )
 
     def available(self, model_name: str) -> bool:
@@ -98,10 +127,32 @@ class ModelStateStore:
             "failures": state.failures,
             "total_latency_ms": state.total_latency_ms + latency_ms,
             "total_tokens": state.total_tokens + total_tokens,
-            "prompt_tokens": int(data.get(model_name, {}).get("prompt_tokens", 0)) + prompt_tokens,
-            "completion_tokens": int(data.get(model_name, {}).get("completion_tokens", 0)) + completion_tokens,
+            "prompt_tokens": _int_field(data.get(model_name, {}), "prompt_tokens") + prompt_tokens,
+            "completion_tokens": _int_field(data.get(model_name, {}), "completion_tokens") + completion_tokens,
             "cooldown_until": 0.0,
             "last_error": None,
+        }
+        self._write(data)
+
+    def record_usage(
+        self,
+        model_name: str,
+        total_tokens: int,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> None:
+        data = self._read()
+        state = self.get(model_name)
+        raw = data.get(model_name, {})
+        data[model_name] = {
+            "successes": state.successes,
+            "failures": state.failures,
+            "total_latency_ms": state.total_latency_ms,
+            "total_tokens": state.total_tokens + total_tokens,
+            "prompt_tokens": _int_field(raw, "prompt_tokens") + prompt_tokens,
+            "completion_tokens": _int_field(raw, "completion_tokens") + completion_tokens,
+            "cooldown_until": state.cooldown_until,
+            "last_error": state.last_error,
         }
         self._write(data)
 

@@ -21,6 +21,16 @@ def _reply(content: str = "hi") -> SimpleNamespace:
     )
 
 
+def _reply_without_usage(content: str = "hi") -> SimpleNamespace:
+    message = SimpleNamespace(role="assistant", content=content, tool_calls=None)
+    return SimpleNamespace(
+        id="chatcmpl-test",
+        created=1700000000,
+        choices=[SimpleNamespace(message=message, finish_reason="stop")],
+        usage=None,
+    )
+
+
 def _tool_call(name: str = "x", arguments: str = "{}") -> SimpleNamespace:
     return SimpleNamespace(
         id="call_1",
@@ -95,6 +105,34 @@ def test_plain_completion_uses_cache(monkeypatch: MonkeyPatch, tmp_path: Path) -
     assert first.json()["choices"][0]["message"]["content"] == "call-1"
     assert second.json()["choices"][0]["message"]["content"] == "call-1"
     assert calls == 1
+
+
+def test_plain_completion_estimates_usage_when_provider_omits_it(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    async def fake_complete(
+        messages: list[dict[str, object]],
+        model_name: str,
+        config: Config,
+        **kwargs: object,
+    ) -> tuple[SimpleNamespace, str]:
+        return _reply_without_usage("estimated answer"), model_name
+
+    monkeypatch.setattr(llm_client, "complete", fake_complete)
+
+    with TestClient(create_app(_config(tmp_path))) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+        )
+
+    body = response.json()
+    assert response.status_code == 200
+    assert body["usage"]["prompt_tokens"] > 0
+    assert body["usage"]["completion_tokens"] > 0
+    assert body["usage"]["total_tokens"] == (
+        body["usage"]["prompt_tokens"] + body["usage"]["completion_tokens"]
+    )
 
 
 def test_tool_call_response_is_not_cached(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
@@ -190,7 +228,10 @@ def test_streaming_completion_uses_cache(monkeypatch: MonkeyPatch, tmp_path: Pat
     assert second.status_code == 200
     assert '"content": "call-1 "' in first.text
     assert '"content": "done"' in first.text
+    assert '"usage": {"prompt_tokens":' in first.text
     assert '"content": "call-1 done"' in second.text
+    assert '"usage": {' in second.text
+    assert '"prompt_tokens":' in second.text
     assert stream.calls == 1
 
 

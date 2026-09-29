@@ -367,7 +367,9 @@ router code.
 `context.max_prompt_tokens` is disabled by default. When set, the router
 estimates prompt size before provider calls. `overflow_strategy: reject`
 returns a 400 for oversized prompts; `truncate` keeps system messages and the
-most recent configured number of messages.
+most recent configured number of messages. Completion responses include
+`X-Prompt-Tokens-Estimated` and `X-Context-Truncated` headers so clients and
+logs can see the budget decision that was applied.
 
 The response cache is disabled by default and only stores safe completed text
 responses. Requests may include caller tools and prior tool-result messages;
@@ -421,7 +423,10 @@ Response:
 ```
 
 Set `"stream": true` for a `text/event-stream` response instead (the model
-actually used is reported in the `X-Routed-Model` response header).
+actually used is reported in the `X-Routed-Model` response header). The final
+stream chunk includes `usage`; if the upstream provider omits token counts,
+the router fills them with its local prompt/output estimate so clients still
+have a compaction signal.
 
 **`GET /v1/models`** — lists configured models (`id`, `provider`, `tier`).
 
